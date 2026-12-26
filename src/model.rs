@@ -68,6 +68,8 @@ pub struct Sample {
 
     /// 0-100, whole machine.
     pub cpu: f64,
+    /// Speed of the processor. 100 is its normal speed. None when not known.
+    pub speed: Option<f64>,
     /// 0-100, whole machine.
     pub top_cpu: Vec<Usage>,
 

@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.6
+
+WhyLag? can now help, not only explain. It changes something only after you allowed it and clicked.
+
+- "Is the PC slow?" on the first page and "Why is the PC slow?" in the menu next to the clock show
+  the reason and which programs you can close. It looks at the last two minutes first.
+- "Close" asks a program to close, like a click on X, so it can still ask you to save. It is never
+  forced, and parts of Windows are never offered. Afterwards you see free memory and processor use
+  before and after.
+- Programs that start with Windows can be turned off and on again in Checkup, Startup. Those for all
+  users and apps from the Microsoft Store still need Windows Settings.
+- Settings, Permissions: both are off until you allow them. WhyLag? asks the first time you need one.
+- A notice when the PC was busy for a minute while no game is open. It can be turned off.
+- A calmer look with four themes: violet, blue, mint and rose, each light or dark. Orange now only
+  means that something needs a look. Choose one under Settings, General, Theme.
+- A new icon.
+- A file with the same version but another build can update the installed program.
+
+## 1.5
+
+- Notices when the processor runs well below its normal speed although it has a lot to do. Heat or
+  saving power can cause that. Before, such a freeze often had no clear cause.
+
 ## 1.4
 
 - Arabic, from right to left. Choose it under Settings, General, Language. Auto follows Windows.

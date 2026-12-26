@@ -57,7 +57,7 @@ fn shortcut() -> Option<PathBuf> {
 pub enum Opened {
     /// It is the installed program.
     Installed,
-    /// The same version or a newer one is installed, so open that.
+    /// The same file or a newer version is installed, so open that.
     Outdated,
     /// It could replace this installed version.
     Update(String),
@@ -75,7 +75,13 @@ pub fn this_copy() -> Opened {
     if std::env::current_exe().is_ok_and(|own| same(&own, &program)) {
         return Opened::Installed;
     }
-    compare(installed_version().as_deref().unwrap_or("0"), version())
+    let installed = installed_version().unwrap_or("0".into());
+    // Several builds can share a number, so a different file can replace it too.
+    let other = || std::env::current_exe().and_then(fs::read).ok() != fs::read(&program).ok();
+    if numbers(&installed) == numbers(version()) && other() {
+        return Opened::Update(installed);
+    }
+    compare(&installed, version())
 }
 
 fn compare(installed: &str, own: &str) -> Opened {

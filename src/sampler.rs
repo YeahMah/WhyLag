@@ -2,7 +2,7 @@
 //! every process, so no other process is ever opened.
 
 use crate::{
-    analyze::{STALL, browser, ram_full},
+    analyze::{STALL, browser, disk_slow, ram_full},
     apps,
     days::Tracker,
     disk::Disks,
@@ -12,6 +12,7 @@ use crate::{
     model::{GpuUse, Program, Sample, Usage},
     names,
     net::Net,
+    speed::Speed,
     stutter::{Recent, Stutter},
 };
 use std::{
@@ -129,6 +130,7 @@ pub struct Sampler {
     /// The process that last stopped responding: PID, start time and name.
     last_hung: Option<(u32, i64, Arc<str>)>,
     gpu: Gpu,
+    speed: Speed,
     net: Net,
     stutter: Stutter,
     ghost: Option<unsafe extern "system" fn(HWND) -> HWND>,
@@ -156,6 +158,7 @@ impl Sampler {
             front: None,
             last_hung: None,
             gpu: Gpu::start(),
+            speed: Speed::start(),
             net,
             stutter,
             ghost,
@@ -207,6 +210,7 @@ impl Sampler {
         }
         out.disk = self.disks.sample();
         out.net = self.net.latest();
+        out.speed = self.speed.latest();
         out.hitches = self.stutter.take();
         self.look_at_front(&mut out);
         out
@@ -547,11 +551,13 @@ struct Warning {
 
 impl Warning {
     const AFTER: f64 = 10.0;
+    /// Being busy is normal for a while.
+    const BUSY_AFTER: f64 = 60.0;
     const QUIET: f64 = 1800.0;
 
-    fn due(&mut self, bad: bool, s: &Sample) -> bool {
+    fn due(&mut self, bad: bool, s: &Sample, after: f64) -> bool {
         self.secs = if bad { self.secs + s.dt } else { 0.0 };
-        let due = self.secs >= Self::AFTER && s.t >= self.quiet_until;
+        let due = self.secs >= after && s.t >= self.quiet_until;
         if due {
             self.quiet_until = s.t + Self::QUIET;
         }
@@ -567,6 +573,8 @@ pub enum Event<'a> {
     MemoryFull(Option<Usage>),
     /// The graphics card slowed down at this many degrees.
     TooHot(f64),
+    /// The processor or the disk is overloaded for a while, without a game.
+    Slow,
     /// A game is over.
     Played(Session),
 }
@@ -613,6 +621,7 @@ pub fn start(
             let mut watch = FreezeWatch::default();
             let mut stutters = StutterWatch::default();
             let (mut memory, mut heat) = (Warning::default(), Warning::default());
+            let mut slow = Warning::default();
             let mut days = Tracker::start(log::now());
             loop {
                 std::thread::sleep(INTERVAL);
@@ -623,11 +632,15 @@ pub fn start(
                 if let Some(session) = over {
                     noticed(Event::Played(session));
                 }
-                if memory.due(ram_full(&sample), &sample) {
+                let busy = sample.game.is_none() && (sample.cpu >= 90.0 || disk_slow(&sample));
+                if slow.due(busy, &sample, Warning::BUSY_AFTER) {
+                    noticed(Event::Slow);
+                }
+                if memory.due(ram_full(&sample), &sample, Warning::AFTER) {
                     noticed(Event::MemoryFull(sample.top_ram.first().cloned()));
                 }
                 let slowed = sample.gpu.and_then(|g| g.heat).is_some_and(|h| h.slowed);
-                if heat.due(slowed, &sample) {
+                if heat.due(slowed, &sample, Warning::AFTER) {
                     noticed(Event::TooHot(sample.degrees()));
                 }
                 let mut history = shared.lock().unwrap();
@@ -670,7 +683,7 @@ mod tests {
                         dt: 1.0,
                         ..Default::default()
                     };
-                    warning.due(bad(i), &s)
+                    warning.due(bad(i), &s, Warning::AFTER)
                 })
                 .collect()
         };

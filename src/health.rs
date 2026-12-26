@@ -16,7 +16,9 @@ use windows::{
             Environment::ExpandEnvironmentStringsW,
             Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
             Registry::*,
-            SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            SystemInformation::{
+                GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+            },
         },
     },
     core::{HSTRING, PCWSTR, PWSTR},
@@ -70,14 +72,51 @@ pub struct Item {
     pub place: Option<Place>,
 }
 
-/// A program that starts with Windows.
+/// A program that starts with Windows, or would if it was not turned off.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Starter {
     /// What the program called itself there.
     pub name: String,
     /// Its file name, when that says which program it is.
     pub file: Option<String>,
+    pub on: bool,
+    /// Where Windows notes whether it is on. None when it is there for all
+    /// users, because changing that needs an administrator.
+    pub switch: Option<Switch>,
 }
+
+/// The list and the name of a program in what Windows notes for this user.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Switch {
+    list: &'static str,
+    name: String,
+}
+
+impl Switch {
+    /// Does the same as the switch in Windows Settings. The program and its
+    /// entry stay, so it can always be turned on again.
+    fn set(&self, on: bool) -> bool {
+        set_approved(&format!(r"{APPROVED}\{}", self.list), &self.name, on)
+    }
+}
+
+fn set_approved(path: &str, name: &str, on: bool) -> bool {
+    // 2 is on, 3 is off, followed by when it was turned off.
+    let mut value = [0u8; 12];
+    value[0] = if on { 2 } else { 3 };
+    if !on {
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        value[4..8].copy_from_slice(&now.dwLowDateTime.to_le_bytes());
+        value[8..].copy_from_slice(&now.dwHighDateTime.to_le_bytes());
+    }
+    let (path, name) = (HSTRING::from(path), HSTRING::from(name));
+    let data = Some(value.as_ptr() as _);
+    let size = value.len() as u32;
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &path, &name, REG_BINARY.0, data, size) }.is_ok()
+}
+
+/// Windows Settings notes here what the user turned off.
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 
 #[derive(Clone, Debug)]
 pub struct Checkup {
@@ -88,6 +127,21 @@ pub struct Checkup {
 impl Checkup {
     pub fn to_look_at(&self) -> usize {
         self.items.iter().filter(|i| i.state == State::Look).count()
+    }
+
+    /// Turns a program that starts with Windows on or off. True when it worked.
+    pub fn switch(&mut self, index: usize) -> bool {
+        let Some(starter) = self.starters.get_mut(index) else { return false };
+        let on = !starter.on;
+        if !starter.switch.as_ref().is_some_and(|s| s.set(on)) {
+            return false;
+        }
+        starter.on = on;
+        let count = self.starters.iter().filter(|s| s.on).count();
+        if let Some(item) = self.items.iter_mut().find(|i| i.kind == Kind::Startup) {
+            *item = startup(count);
+        }
+        true
     }
 }
 
@@ -106,7 +160,7 @@ pub fn check() -> Checkup {
         });
     }
     items.extend(battery());
-    items.push(startup(starters.len()));
+    items.push(startup(starters.iter().filter(|s| s.on).count()));
     items.push(upgrade(&days::read(), memory(), on_hard_disk(system)));
     // What needs a look comes first.
     items.sort_by_key(|i| i.state != State::Look);
@@ -305,16 +359,17 @@ impl Drop for Key {
     }
 }
 
-/// What starts with Windows and was not turned off. Apps from the Microsoft
+/// What starts with Windows, and what was turned off. Apps from the Microsoft
 /// Store keep their own list, which is only in Windows Settings.
 fn starters() -> Vec<Starter> {
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
-    const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
-    // Windows Settings notes here what the user turned off.
-    let off = |root, list: &str, name: &str| {
+    let on = |root, list: &str, name: &str| {
         let key = Key::open(root, &format!(r"{APPROVED}\{list}"));
-        key.and_then(|k| k.first_byte(name)).is_some_and(|b| b & 1 != 0)
+        key.and_then(|k| k.first_byte(name)).is_none_or(|b| b & 1 == 0)
+    };
+    let switch = |root, list, name: &str| {
+        (root == HKEY_CURRENT_USER).then(|| Switch { list, name: name.into() })
     };
     let mut found: Vec<Starter> = Vec::new();
     for (root, path, list) in [
@@ -324,9 +379,10 @@ fn starters() -> Vec<Starter> {
     ] {
         for (name, command) in Key::open(root, path).map(|k| k.texts()).unwrap_or_default() {
             let file = program_of(&expand(&command)).filter(|p| p.exists());
-            if let Some(file) = file.filter(|_| !name.is_empty() && !off(root, list, &name)) {
+            if let Some(file) = file.filter(|_| !name.is_empty()) {
                 let file = telling(&file).then(|| apps::add(&file)).flatten();
-                found.push(Starter { name, file });
+                let (on, switch) = (on(root, list, &name), switch(root, list, &name));
+                found.push(Starter { name, file, on, switch });
             }
         }
     }
@@ -335,15 +391,21 @@ fn starters() -> Vec<Starter> {
         let folder = PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let file = entry.file_name().to_string_lossy().to_string();
-            if file.eq_ignore_ascii_case("desktop.ini") || off(root, "StartupFolder", &file) {
+            if file.eq_ignore_ascii_case("desktop.ini") {
                 continue;
             }
             let name = entry.path().file_stem().map(|s| s.to_string_lossy().to_string());
-            found.push(Starter { name: name.unwrap_or(file), file: None });
+            let list = "StartupFolder";
+            let (on, switch) = (on(root, list, &file), switch(root, list, &file));
+            found.push(Starter { name: name.unwrap_or(file), file: None, on, switch });
         }
     }
-    found.sort_by_key(|s| s.name.to_lowercase());
+    // What the user cannot change here is only worth showing while it is on.
+    found.retain(|s| s.on || s.switch.is_some());
+    // Of two with the same name, the one that is on stays.
+    found.sort_by_key(|s| (s.name.to_lowercase(), !s.on));
     found.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    found.sort_by_key(|s| !s.on);
     found
 }
 
@@ -413,6 +475,19 @@ mod tests {
         assert_eq!(say(&days(10, 900.0, 0.0), None), "More memory would help");
         assert_eq!(say(&days(10, 0.0, 2000.0), None), "The processor is often at its limit");
         assert_eq!(say(&[], Some(true)), "An SSD would help most");
+    }
+
+    #[test]
+    fn a_startup_program_can_be_turned_off_and_on_again() {
+        // Not the real list, so that a test never changes this PC.
+        let path = format!(r"Software\WhyLagTest{}", std::process::id());
+        let first = || Key::open(HKEY_CURRENT_USER, &path).and_then(|k| k.first_byte("a.lnk"));
+        assert!(set_approved(&path, "a.lnk", false));
+        let off = first();
+        assert!(set_approved(&path, "a.lnk", true));
+        let on = first();
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(&path)) };
+        assert_eq!((off, on, first()), (Some(3), Some(2), None));
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub struct Settings {
     pub top: bool,
     /// 0 follows Windows, 1 is light, 2 is dark.
     pub theme: u32,
+    /// Which color theme: violet, blue, mint or rose.
+    pub palette: u32,
     /// 0 follows Windows, 1 is English, 2 is Arabic.
     pub language: u32,
     /// Shorter hitches do not count.
@@ -35,6 +37,12 @@ pub struct Settings {
     pub warn_memory: bool,
     /// Tell the user when the graphics card got too hot.
     pub warn_heat: bool,
+    /// Tell the user when the PC is busy for a while.
+    pub warn_slow: bool,
+    /// Permission to ask a program to close, after a click.
+    pub may_close: bool,
+    /// Permission to change which programs start with Windows, after a click.
+    pub may_startup: bool,
     /// Remember how long games were played.
     pub games: bool,
     /// Show a notice with the sum after a game.
@@ -65,11 +73,15 @@ impl Default for Settings {
             stutter: true,
             top: true,
             theme: 0,
+            palette: 0,
             language: 0,
             stutter_ms: 100,
             sound: false,
             warn_memory: true,
             warn_heat: true,
+            warn_slow: true,
+            may_close: false,
+            may_startup: false,
             games: true,
             sum_up: false,
             keep_days: 0,
@@ -107,11 +119,15 @@ impl Settings {
             ("stutter", self.stutter as u32),
             ("on_top", self.top as u32),
             ("theme", self.theme),
+            ("palette", self.palette),
             ("language", self.language),
             ("stutter_ms", self.stutter_ms),
             ("sound", self.sound as u32),
             ("warn_memory", self.warn_memory as u32),
             ("warn_heat", self.warn_heat as u32),
+            ("warn_slow", self.warn_slow as u32),
+            ("may_close", self.may_close as u32),
+            ("may_startup", self.may_startup as u32),
             ("games", self.games as u32),
             ("sum_up", self.sum_up as u32),
             ("keep_days", self.keep_days),
@@ -138,11 +154,15 @@ impl Settings {
                 "stutter" => s.stutter = value != 0,
                 "on_top" => s.top = value != 0,
                 "theme" => s.theme = value,
+                "palette" => s.palette = value.min(3),
                 "language" => s.language = value.min(2),
                 "stutter_ms" => s.stutter_ms = value.clamp(100, 1000),
                 "sound" => s.sound = value != 0,
                 "warn_memory" => s.warn_memory = value != 0,
                 "warn_heat" => s.warn_heat = value != 0,
+                "warn_slow" => s.warn_slow = value != 0,
+                "may_close" => s.may_close = value == 1,
+                "may_startup" => s.may_startup = value == 1,
                 "games" => s.games = value != 0,
                 "sum_up" => s.sum_up = value != 0,
                 "keep_days" => s.keep_days = value,
@@ -262,11 +282,15 @@ mod tests {
             stutter: false,
             top: false,
             theme: 2,
+            palette: 3,
             language: 2,
             stutter_ms: 250,
             sound: true,
             warn_memory: false,
             warn_heat: false,
+            warn_slow: false,
+            may_close: true,
+            may_startup: true,
             games: false,
             sum_up: true,
             keep_days: 30,
@@ -280,6 +304,9 @@ mod tests {
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(s.shortcut(), "Ctrl+Shift+F10");
         assert_eq!(Settings::default().shortcut(), "Ctrl+Alt+W");
+        // Nothing is allowed until the user says so, also after an update.
+        let old = Settings::parse("internet=1\ngames=1\n");
+        assert!(!old.may_close && !old.may_startup);
     }
 
     #[test]

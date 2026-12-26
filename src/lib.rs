@@ -1,5 +1,6 @@
 pub mod analyze;
 pub mod apps;
+pub mod close;
 pub mod days;
 pub mod disk;
 pub mod events;
@@ -20,4 +21,5 @@ pub mod sampler;
 pub mod saved;
 pub mod settings;
 pub mod slow;
+pub mod speed;
 pub mod stutter;

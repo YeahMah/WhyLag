@@ -19,6 +19,16 @@ pub struct Finding {
     pub who: Option<String>,
 }
 
+/// What is wrong right now, or else what was in all readings.
+pub fn now(samples: &[Sample]) -> Option<Vec<Finding>> {
+    /// Someone who asks because it is slow means the last moments.
+    const LAST: f64 = 120.0;
+    let end = samples.last()?.t;
+    let from = samples.partition_point(|s| s.t < end - LAST);
+    let recent = look(&samples[from..]).filter(|found| !found.is_empty());
+    recent.or_else(|| look(samples))
+}
+
 /// None while there are too few readings. The most important first.
 pub fn look(samples: &[Sample]) -> Option<Vec<Finding>> {
     let total: f64 = samples.iter().map(|s| s.dt).sum();
@@ -124,6 +134,15 @@ mod tests {
         assert_eq!(look(&minutes(|_, _| {})[..30]), None);
         // A short peak is not why it is slow.
         assert_eq!(causes(&minutes(|i, s| if i < 20 { s.cpu = 100.0 })), []);
+    }
+
+    #[test]
+    fn what_just_started_counts() {
+        let late = minutes(|i, s| if i > 250 { s.cpu = 100.0 });
+        assert_eq!(causes(&late), []);
+        assert_eq!(now(&late).unwrap()[0].cause, Cause::Cpu);
+        let early = minutes(|i, s| if i < 100 { s.cpu = 100.0 });
+        assert_eq!(now(&early).unwrap()[0].cause, Cause::Cpu);
     }
 
     #[test]

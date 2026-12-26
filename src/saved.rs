@@ -2,7 +2,7 @@
 //! can be opened again from History.
 
 use crate::{
-    analyze::{Cause, Confidence, Report, Verdict},
+    analyze::{Cause, Confidence, Report, SPEED_MATTERS, Verdict},
     log::folder,
     heat::Heat,
     model::{DiskUse, GpuUse, NetUse, Sample, Usage},
@@ -87,6 +87,10 @@ fn evidence(samples: &[Sample]) -> String {
     ];
     for (what, value) in others {
         let _ = writeln!(out, "peak\t{what}\t{value:.1}");
+    }
+    let speeds = samples.iter().filter(|s| s.cpu >= SPEED_MATTERS).filter_map(|s| s.speed);
+    if let Some(lowest) = speeds.reduce(f64::min) {
+        let _ = writeln!(out, "low\tbusy processor speed %\t{lowest:.1}");
     }
     out
 }
@@ -254,6 +258,7 @@ mod tests {
             t: 12.5,
             dt: 1.0,
             cpu: 61.5,
+            speed: Some(72.0),
             mem_total: 1000,
             mem_avail: 620,
             gpu: Some(GpuUse {
@@ -284,6 +289,7 @@ mod tests {
         let text = to_text(&report, &[full, empty]);
         assert!(text.contains("top\tcpu\t55.5\tmy game.exe\n"));
         assert!(text.contains("peak\tlongest stutter ms\t120.0\n"));
+        assert!(text.contains("low\tbusy processor speed %\t72.0\n"));
         let (r, s) = from_text(&text).unwrap();
         assert_eq!(r.verdict, report.verdict);
         assert_eq!((r.cause, r.closed, r.lasted), (Cause::Cpu, true, 8.0));

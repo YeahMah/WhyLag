@@ -10,11 +10,14 @@ use std::{
         Arc, Mutex,
         atomic::Ordering,
     },
+    time::{Duration, Instant},
 };
-use view::{Action, Page, View};
+use view::{Action, Help, Load, Page, View, load};
 use whylag::{
     analyze::{Verdict, analyze_with, sudden_shutdown},
-    apps, events, export,
+    apps,
+    close::{self, Closing, Left},
+    events, export,
     feedback::{self, Answer},
     games,
     health::{self, Checkup},
@@ -34,7 +37,7 @@ use windows::{
             CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
         },
         Graphics::{
-            Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+            Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
             Gdi::{
                 GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
                 MonitorFromWindow, ScreenToClient,
@@ -85,6 +88,7 @@ const WM_CHECKED: u32 = WM_APP + 6;
 const MENU_SHOW: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_LIVE: usize = 3;
+const MENU_HELP: usize = 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Runs only while the live readings are on screen.
 const LIVE_TIMER: usize = 1;
@@ -92,13 +96,25 @@ const LIVE_TIMER: usize = 1;
 const NOTICE_TIMER: usize = 2;
 /// Runs only while a switch slides.
 const SLIDE_TIMER: usize = 3;
+/// Runs only while a program is asked to close.
+const CLOSE_TIMER: usize = 4;
 
 /// What a click on the notice opens.
 #[derive(Clone, Copy)]
 enum Told {
     Report(u64),
     Live,
+    Help,
     Games,
+}
+
+/// A program that the user closed from here, to say whether it helped.
+struct Asked {
+    closing: Closing,
+    since: Instant,
+    /// When it was gone.
+    gone: Option<Instant>,
+    before: Load,
 }
 
 /// Something to tell the user that is not a freeze.
@@ -122,6 +138,10 @@ struct App {
     alerts: Arc<Mutex<Vec<Alert>>>,
     /// The result of the checkup, from the thread that made it.
     checked: Arc<Mutex<Option<Checkup>>>,
+    asked: Option<Asked>,
+    /// Readings from before this say nothing about why it is slow now,
+    /// because the user closed something.
+    helped: f64,
     /// A freeze was noticed that the user has not looked at yet.
     unseen: bool,
     /// Freezes the user was not told about yet: the time of the last, and how many.
@@ -283,9 +303,13 @@ fn main() -> windows::core::Result<()> {
                     let text = most.map_or("Close programs you do not need.".into(), |u| {
                         let gb = u.value / (1u64 << 30) as f64;
                         let name = apps::show(&u.name);
-                        format!("{name} uses the most, {gb:.1} GB. Click to see all.")
+                        format!("{name} uses the most, {gb:.1} GB. Click to see what you can do.")
                     });
-                    alert("Memory is almost full".into(), &text, Told::Live, true);
+                    alert("Memory is almost full".into(), &text, Told::Help, true);
+                }
+                Event::Slow if choices.warn_slow => {
+                    let text = "Click to see why and what you can do.";
+                    alert("The PC is busy and may be slow".into(), text, Told::Help, true);
                 }
                 Event::TooHot(degrees) if choices.warn_heat => {
                     let title = format!("The graphics card got too hot: {degrees:.0} °C");
@@ -317,6 +341,8 @@ fn main() -> windows::core::Result<()> {
             shared,
             alerts,
             checked: Default::default(),
+            asked: None,
+            helped: 0.0,
             unseen: false,
             waiting: None,
             told: None,
@@ -442,7 +468,11 @@ fn open(window: HWND, page: Page) {
             }
             Page::Checkup => {
                 let samples = app.samples();
-                app.view.set_slow(&samples);
+                let from = samples.partition_point(|s| s.t < app.helped);
+                app.view.set_slow(&samples[from..]);
+                if app.asked.is_none() {
+                    app.view.help = None;
+                }
             }
             Page::Settings => app.view.startup = settings::starts_with_windows(),
             Page::Report | Page::Welcome | Page::Install => {}
@@ -460,6 +490,105 @@ fn open(window: HWND, page: Page) {
         unsafe { SetTimer(Some(window), LIVE_TIMER, 1000, None) };
     } else {
         stop_live(window);
+    }
+}
+
+/// Why it is slow, and what the user can close.
+fn help(window: HWND) {
+    with_app(|app| app.view.set_look(0));
+    open(window, Page::Checkup);
+}
+
+/// Whether the user allows something, asking when it is still off.
+fn allowed(window: HWND, permission: fn(&mut Settings) -> &mut bool, about: &str) -> bool {
+    if with_app(|app| *permission(&mut app.view.settings)) == Some(true) {
+        return true;
+    }
+    let text = format!(
+        "{about}\n\nDo you allow it? You can turn it off again in Settings, under Permissions."
+    );
+    let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+    if message(Some(window), &text, style) != IDYES {
+        return false;
+    }
+    with_app(|app| {
+        let choices = &mut app.view.settings;
+        *permission(choices) = true;
+        choices.save();
+        *app.shared.lock().unwrap() = *choices;
+    });
+    true
+}
+
+/// Asks a program to close, after the user confirmed it.
+fn close_program(window: HWND, index: u8) {
+    let name = with_app(|app| {
+        let free = app.asked.is_none();
+        app.view.closable.get(index as usize).filter(|_| free).map(|p| p.name.clone())
+    });
+    let Some(name) = name.flatten() else { return };
+    let about = "WhyLag? may not close programs yet. It only asks them to close, like a click on X.";
+    if !allowed(window, |s| &mut s.may_close, about) {
+        return present(window);
+    }
+    let text = format!("Close {}?\n\nSave your work in it first.", apps::show(&name));
+    let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+    if message(Some(window), &text, style) != IDYES {
+        return present(window);
+    }
+    let closing = close::ask(&name);
+    let refused = closing.is_none();
+    with_app(|app| {
+        let before = load(&app.samples());
+        app.asked = closing.map(|closing| Asked { closing, since: Instant::now(), gone: None, before });
+        let state = if refused { Help::Refused } else { Help::Waiting };
+        app.view.help = Some((name, state));
+    });
+    if !refused {
+        unsafe { SetTimer(Some(window), CLOSE_TIMER, 500, None) };
+    }
+    present(window);
+}
+
+/// Looks whether the program is gone, and what that changed.
+fn look_at_closing(window: HWND) {
+    /// The readings need a moment to show the difference.
+    const SETTLE: Duration = Duration::from_secs(5);
+    const HIDDEN: Duration = Duration::from_secs(10);
+    const WAIT: Duration = Duration::from_secs(30);
+    let done = with_app(|app| {
+        let Some(asked) = &mut app.asked else { return true };
+        let waited = asked.since.elapsed();
+        let state = match asked.closing.left() {
+            Left::Nothing => {
+                let gone = asked.gone.get_or_insert_with(Instant::now).elapsed();
+                (gone >= SETTLE).then_some(Help::Closed)
+            }
+            Left::Hidden => (waited >= HIDDEN).then_some(Help::Hidden),
+            Left::Open => (waited >= WAIT).then_some(Help::Open),
+        };
+        let Some(state) = state else { return false };
+        let before = asked.before;
+        let samples = app.samples();
+        let state = match state {
+            Help::Closed => {
+                app.helped = samples.last().map_or(0.0, |s| s.t);
+                Help::Helped(before, load(&samples))
+            }
+            state => state,
+        };
+        if let Some(help) = &mut app.view.help {
+            help.1 = state;
+        }
+        app.asked = None;
+        true
+    });
+    if done == Some(true) {
+        let _ = unsafe { KillTimer(Some(window), CLOSE_TIMER) };
+        if unsafe { IsWindowVisible(window) }.as_bool() {
+            fit(window);
+            redraw(window);
+        }
     }
 }
 
@@ -739,6 +868,18 @@ fn act(window: HWND, action: Action) {
         Action::Live => return open(window, Page::Live),
         Action::History => return open(window, Page::History),
         Action::Checkup => return open(window, Page::Checkup),
+        Action::Help => return help(window),
+        Action::Close(index) => return close_program(window, index),
+        Action::Starter(index) => {
+            let about = "WhyLag? may not change startup programs yet. It only uses the same switch as Windows Settings.";
+            if !allowed(window, |s| &mut s.may_startup, about) {
+                return present(window);
+            }
+            let checkup = |app: &mut App| Some(app.view.checkup.as_mut()?.switch(index as usize));
+            if with_app(checkup).flatten() != Some(true) {
+                message(Some(window), "Windows did not allow the change.", MB_ICONERROR);
+            }
+        }
         Action::Settings => return open(window, Page::Settings),
         Action::Games => {
             open(window, Page::History);
@@ -834,6 +975,9 @@ fn act(window: HWND, action: Action) {
                     Action::ToggleSound => &mut choices.sound,
                     Action::ToggleWarnMemory => &mut choices.warn_memory,
                     Action::ToggleWarnHeat => &mut choices.warn_heat,
+                    Action::ToggleWarnSlow => &mut choices.warn_slow,
+                    Action::ToggleMayClose => &mut choices.may_close,
+                    Action::ToggleMayStartup => &mut choices.may_startup,
                     Action::ToggleGames => &mut choices.games,
                     Action::ToggleSumUp => &mut choices.sum_up,
                     Action::ToggleAuto => &mut choices.auto,
@@ -843,6 +987,7 @@ fn act(window: HWND, action: Action) {
                 match action {
                     Action::Mode(mode) => choices.mode = mode,
                     Action::Theme(theme) => choices.theme = theme,
+                    Action::Palette(palette) => choices.palette = palette,
                     Action::Language(language) => choices.language = language,
                     Action::StutterMs(ms) => choices.stutter_ms = ms,
                     Action::Keep(days) => choices.keep_days = days,
@@ -965,9 +1110,9 @@ fn present(window: HWND) {
             let _ = SetWindowPos(window, None, x, y, 0, 0, flags);
         }
         let dpi = GetDpiForWindow(window);
-        let Some((size, dark)) = with_app(|app| {
+        let Some((size, dark, colors)) = with_app(|app| {
             app.view.refresh_theme();
-            (app.view.measure(dpi), app.view.dark())
+            (app.view.measure(dpi), app.view.dark(), app.view.title_colors())
         }) else {
             return;
         };
@@ -978,6 +1123,10 @@ fn present(window: HWND) {
             &dark as *const _ as _,
             size_of_val(&dark) as u32,
         );
+        // The title bar looks like part of the page.
+        for (what, color) in [DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR].into_iter().zip(colors) {
+            let _ = DwmSetWindowAttribute(window, what, &color as *const _ as _, size_of_val(&color) as u32);
+        }
         if zoomed {
             // Not ShowWindow: its first call in a program also restores the size.
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW;
@@ -1118,6 +1267,7 @@ fn tray_menu(window: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, &HSTRING::from(tr("What just happened?")));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_HELP, &HSTRING::from(tr("Why is the PC slow?")));
         let _ = AppendMenuW(menu, MF_STRING, MENU_LIVE, &HSTRING::from(tr("Live readings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, &HSTRING::from(tr("Exit")));
@@ -1145,6 +1295,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
             redraw(window);
         }
+        WM_TIMER if w.0 == CLOSE_TIMER => look_at_closing(window),
         WM_ALERT => alerted(window),
         WM_PROGRAM if unsafe { IsWindowVisible(window) }.as_bool() => {
             fit(window);
@@ -1168,6 +1319,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 match with_app(|app| app.told.take()).flatten() {
                     Some(Told::Report(time)) => open_saved(window, time),
                     Some(Told::Live) => open(window, Page::Live),
+                    Some(Told::Help) => help(window),
                     Some(Told::Games) => {
                         open(window, Page::History);
                         act(window, Action::List(2));
@@ -1182,6 +1334,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         WM_COMMAND => match w.0 & 0xFFFF {
             MENU_SHOW => investigate(window),
             MENU_LIVE => home(window),
+            MENU_HELP => help(window),
             MENU_EXIT => {
                 let _ = unsafe { DestroyWindow(window) };
             }

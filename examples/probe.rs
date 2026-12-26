@@ -17,9 +17,10 @@ fn main() {
                 .map_or(String::new(), |u| format!("{} {:.1}", u.name, u.value))
         };
         println!(
-            "dt {:.2} cpu {:.0}% [{}] mem {:.0}% [{}] faults {:.0}/s disk {:.0}% io [{}] gpu {:?} [{}] vram [{}] net {:?} front {:?} hung {:?} hitches {:?}",
+            "dt {:.2} cpu {:.0}% speed {:.0?} [{}] mem {:.0}% [{}] faults {:.0}/s disk {:.0}% io [{}] gpu {:?} [{}] vram [{}] net {:?} front {:?} hung {:?} hitches {:?}",
             s.dt,
             s.cpu,
+            s.speed,
             first(&s.top_cpu),
             s.mem_percent(),
             first(&s.top_ram),

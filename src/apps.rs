@@ -310,7 +310,7 @@ fn parse(line: &str) -> Option<(String, App)> {
 }
 
 /// Such as \Device\HarddiskVolume3\Games\game.exe.
-fn path_of(pid: u32) -> Option<String> {
+pub(crate) fn path_of(pid: u32) -> Option<String> {
     #[repr(C)]
     struct Request {
         pid: usize,

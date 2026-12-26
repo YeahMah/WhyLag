@@ -3,7 +3,7 @@
 
 use std::{env, fs, path::Path};
 
-const SIZES: [u32; 6] = [16, 20, 24, 32, 48, 64];
+const SIZES: [u32; 7] = [16, 20, 24, 32, 48, 64, 128];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -41,8 +41,8 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
     out.resize(out.len().next_multiple_of(4), 0);
 }
 
-/// A window torn in two, with the lower half out of place, as a bitmap with
-/// transparency.
+/// A square that leaves a trail behind it, like a window that lags, as a bitmap
+/// with transparency.
 fn draw(size: u32, dot: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for v in [40, size, size * 2] {
@@ -81,20 +81,20 @@ fn color(x: f32, y: f32, size: u32, dot: bool) -> Option<[u8; 3]> {
             _ => {}
         }
     }
-    // The halves start and end on whole pixels, so small icons stay sharp.
-    let snap = |v: f32| (v / 64.0 * size as f32).round() / size as f32;
-    let half = |left, top, right, bottom| {
-        (snap(left)..snap(right)).contains(&x) && (snap(top)..snap(bottom)).contains(&y)
-    };
-    let window =
-        |left, right| rounded(x, y, [snap(left), snap(14.0), snap(right), snap(50.0)], 0.08);
-    if half(12.0, 14.0, 46.0, 30.0) && window(12.0, 46.0) {
-        Some([0xFF, 0xFF, 0xFF])
-    } else if half(18.0, 35.0, 52.0, 50.0) && window(18.0, 52.0) {
-        Some([0x7B, 0x99, 0xF0])
-    } else {
-        rounded(x, y, [0.0, 0.0, 1.0, 1.0], 0.23).then_some([0x2C, 0x2C, 0x2C])
+    if !rounded(x, y, [0.0, 0.0, 1.0, 1.0], 0.25) {
+        return None;
     }
+    let mix = |from: [f32; 3], to: [f32; 3], part: f32| [0, 1, 2].map(|i| from[i] + (to[i] - from[i]) * part);
+    let mut color = mix([246.0, 140.0, 143.0], [214.0, 85.0, 90.0], (x + y) / 2.0);
+    // The squares start and end on whole pixels, so small icons stay sharp.
+    let snap = |v: f32| (v / 64.0 * size as f32).round() / size as f32;
+    for (start, strength) in [(11.0, 0.24), (20.0, 0.48), (29.0, 1.0)] {
+        let (from, to) = (snap(start), snap(start + 24.0));
+        if rounded(x, y, [from, from, to, to], 0.125) {
+            color = mix(color, [255.0; 3], strength);
+        }
+    }
+    Some(color.map(|c| c.round() as u8))
 }
 
 /// Whether a point is in a box with round corners: left, top, right, bottom.

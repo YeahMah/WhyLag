@@ -55,6 +55,8 @@ pub enum Cause {
     Disk,
     Network,
     Heat,
+    /// The processor ran below its normal speed.
+    Slowed,
     Stutter,
     Driver,
     Hardware,
@@ -64,7 +66,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Memory,
         Self::Cpu,
         Self::GraphicsMemory,
@@ -72,6 +74,7 @@ impl Cause {
         Self::Disk,
         Self::Network,
         Self::Heat,
+        Self::Slowed,
         Self::Stutter,
         Self::Driver,
         Self::Hardware,
@@ -89,6 +92,7 @@ impl Cause {
             Self::Disk => "Disk",
             Self::Network => "Connection",
             Self::Heat => "Heat",
+            Self::Slowed => "Slow processor",
             Self::Stutter => "Stutter, cause unknown",
             Self::Driver => "Graphics driver",
             Self::Hardware => "Hardware",
@@ -106,6 +110,7 @@ impl Cause {
             Self::GraphicsMemory => "Graphics memory was full",
             Self::Graphics => "The graphics card was fully used",
             Self::Disk => "The disk was too slow",
+            Self::Slowed => "The processor slowed down",
             Self::Shutdown => "The PC shut down suddenly",
             _ => return None,
         })
@@ -136,13 +141,21 @@ pub struct Report {
 }
 
 impl Report {
+    /// What to say next to a program that froze or stuttered.
+    fn remark(&self) -> &'static str {
+        match self.cause {
+            Cause::Slowed => "The processor slowed down",
+            _ => "No clear cause",
+        }
+    }
+
     /// A small heading, the main answer, and a remark.
     pub fn title(&self) -> (Option<&str>, &str, Option<&str>) {
         match &self.verdict {
             Verdict::Culprit(name, c) => (Some("Likely culprit"), name, Some(c.text())),
             Verdict::Froze(name) if self.closed => (Some("Froze, then closed"), name, None),
-            Verdict::Froze(name) => (Some("Froze"), name, Some("No clear cause")),
-            Verdict::Stuttered(name) => (Some("Stuttered"), name, Some("No clear cause")),
+            Verdict::Froze(name) => (Some("Froze"), name, Some(self.remark())),
+            Verdict::Stuttered(name) => (Some("Stuttered"), name, Some(self.remark())),
             Verdict::Crashed(name) => (Some("Crashed"), name, None),
             Verdict::Nothing => (None, "No freeze noticed", None),
             Verdict::NotSure => match self.cause.headline() {
@@ -183,6 +196,12 @@ const DISK_SLOW_MS: f64 = 25.0;
 const GPU_FULL: f64 = 95.0;
 const VRAM_FULL: f64 = 0.95;
 const HEAT_EPISODE: f64 = 3.0;
+/// A processor with little to do slows down on purpose, so its speed only
+/// counts when it is at least this busy.
+pub const SPEED_MATTERS: f64 = 60.0;
+/// Below this share of its normal speed something holds it back.
+const SPEED_LOW: f64 = 80.0;
+const SPEED_EPISODE: f64 = 3.0;
 /// Fewer hitches than this in a minute are normal.
 const HITCHES: u32 = 3;
 const NET_EPISODE: f64 = 4.0;
@@ -267,6 +286,8 @@ pub fn analyze_with(samples: &[Sample], events: &[Event]) -> Report {
     let net = episode(samples, NET_EPISODE, net_bad);
     let heat = episode(samples, HEAT_EPISODE, |s| heat(s).is_some_and(|h| h.slowed));
 
+    let slowed = episode(samples, SPEED_EPISODE, slowed);
+
     let noted = |test: fn(&Kind) -> bool| {
         /// Windows writes it down when it gave up waiting, or a little later.
         const AFTER: f64 = 10.0;
@@ -291,6 +312,8 @@ pub fn analyze_with(samples: &[Sample], events: &[Event]) -> Report {
         noted(|k| *k == Kind::DiskTrouble).then(disk_error_finding),
         noted(|k| *k == Kind::Hardware).then(hardware_finding),
         memory.filter(relevant).map(|e| memory_finding(e, last.t)),
+        // Before the CPU: being slow is also what makes it look busy.
+        slowed.filter(relevant).map(|e| slowed_finding(e, last.t)),
         cpu.filter(relevant).map(|e| cpu_finding(e, last.t)),
         vram.filter(relevant).map(|e| vram_finding(e, last.t)),
         heat.filter(relevant).map(|e| heat_finding(e, last.t)),
@@ -510,6 +533,10 @@ pub fn disk_slow(s: &Sample) -> bool {
     s.disk
         .as_ref()
         .is_some_and(|d| d.stuck || (d.busy >= DISK_BUSY && d.latency_ms >= DISK_SLOW_MS))
+}
+
+fn slowed(s: &Sample) -> bool {
+    s.cpu >= SPEED_MATTERS && s.speed.is_some_and(|speed| speed < SPEED_LOW)
 }
 
 fn vram_full(s: &Sample) -> bool {
@@ -749,6 +776,24 @@ fn heat_finding(e: &[Sample], now: f64) -> Finding {
         cause: Cause::Heat,
         tip: Some(tip.into()),
         who: Some(who),
+        text,
+    }
+}
+
+/// Windows does not say why it slowed down, so this names no culprit.
+fn slowed_finding(e: &[Sample], now: f64) -> Finding {
+    let lowest = e.iter().filter_map(|s| s.speed).fold(f64::INFINITY, f64::min);
+    let text = format!(
+        "The processor had a lot to do, but ran at only {lowest:.0}% of its normal speed for {}{}.",
+        secs(e),
+        ago(e, now)
+    );
+    let tip = "Heat or saving power can cause this. Clean the dust out of the fans. On a laptop, \
+               plug in the charger.";
+    Finding {
+        cause: Cause::Slowed,
+        tip: Some(tip.into()),
+        who: None,
         text,
     }
 }
@@ -1184,6 +1229,39 @@ mod tests {
         assert_eq!(r.verdict, culprit("Graphics card heat", Confidence::Medium));
         assert!(r.cause == Cause::Heat && r.details[0].contains("84 °C"));
         assert_eq!(run(false).verdict, Verdict::Nothing);
+    }
+
+    #[test]
+    fn a_processor_that_slows_down_under_load_is_noticed() {
+        let run = |cpu: f64, speed: Option<f64>, hung: bool, hog: f64| {
+            analyze(&minute(|i, s| {
+                if i > 45 {
+                    (s.cpu, s.speed) = (cpu, speed);
+                    s.top_cpu = uses(&[("hog.exe", hog)]);
+                }
+                if hung && i > 52 {
+                    s.hung = Some("game.exe".into());
+                }
+            }))
+        };
+        let r = run(97.0, Some(55.0), false, 30.0);
+        assert_eq!((&r.verdict, r.cause), (&Verdict::NotSure, Cause::Slowed));
+        assert_eq!(r.title().1, "The processor slowed down");
+        assert!(r.details[0].contains("only 55% of its normal speed"), "{:?}", r.details);
+
+        let r = run(70.0, Some(55.0), true, 30.0);
+        assert_eq!(r.title(), (Some("Froze"), "game.exe", Some("The processor slowed down")));
+        assert!(r.tip.unwrap().contains("Heat"));
+
+        // A program that takes everything is still the better answer.
+        let r = run(97.0, Some(55.0), true, 90.0);
+        assert_eq!(r.verdict, culprit("hog.exe", Confidence::High));
+        assert!(r.details.iter().any(|d| d.contains("normal speed")));
+
+        // Saving power while there is little to do, full speed, or not known.
+        for (cpu, speed) in [(20.0, Some(40.0)), (70.0, Some(110.0)), (70.0, None)] {
+            assert_eq!(run(cpu, speed, false, 10.0).verdict, Verdict::Nothing);
+        }
     }
 
     #[test]

@@ -228,7 +228,7 @@ const FIXED: &[(&str, &str)] = &[
     ),
     ("You see what most likely caused it", "سترى السبب الأرجح"),
     ("Try what it suggests", "جرب ما يقترحه"),
-    ("It never closes or changes anything itself", "لا يغلق ولا يغير أي شيء بنفسه"),
+    ("It changes nothing unless you allow it", "لا يغير شيئًا إلا إذا سمحت له"),
     ("Start", "ابدأ"),
     ("See an example", "شاهد مثالًا"),
     ("Update WhyLag?", "تحديث [WhyLag?]"),
@@ -272,7 +272,7 @@ const FIXED: &[(&str, &str)] = &[
     ("All good", "كل شيء جيد"),
     ("1 thing to look at", "شيء واحد للمراجعة"),
     ("Drives, restarts and startup programs", "الأقراص وإعادة التشغيل وبرامج البدء"),
-    ("It only looks. It never changes anything", "يفحص فقط، ولا يغير أي شيء"),
+    ("This page only looks. It changes nothing", "هذه الصفحة تفحص فقط، ولا تغير أي شيء"),
     ("Open", "افتح"),
     ("Windows gets slow without room", "ويندوز يبطئ إذا لم تتوفر مساحة"),
     ("Enough room on the drives", "المساحة كافية في الأقراص"),
@@ -304,10 +304,68 @@ const FIXED: &[(&str, &str)] = &[
         "These start with Windows. Fewer make the start faster",
         "هذه البرامج تبدأ مع ويندوز، وكلما قلت صار البدء أسرع",
     ),
-    ("Turn off in Windows Settings", "أوقفها من إعدادات ويندوز"),
+    ("Open Windows Settings", "افتح إعدادات ويندوز"),
     (
-        "Apps from the Microsoft Store are listed only there. Leave antivirus and drivers on",
-        "تطبيقات متجر مايكروسوفت تظهر هناك فقط. اترك مكافح الفيروسات والتعريفات مفعلة",
+        "Those without a switch, and apps from the Microsoft Store, can only be turned off there. \
+         Leave antivirus and drivers on",
+        "ما ليس له مفتاح هنا، وتطبيقات متجر مايكروسوفت، تتوقف من هناك فقط. اترك مكافح \
+         الفيروسات والتعريفات مفعلة",
+    ),
+    // Help while it is slow
+    ("Is the PC slow?", "الجهاز بطيء؟"),
+    ("See why, and what you can do", "اعرف السبب وما يمكنك فعله"),
+    ("Help me", "ساعدني"),
+    ("You can close", "يمكنك إغلاق"),
+    ("Close", "أغلقه"),
+    ("It may be asking you to save", "ربما يسألك عن الحفظ"),
+    ("This takes a few seconds", "يستغرق هذا بضع ثوان"),
+    (
+        "Its window is closed, but it runs on, usually next to the clock",
+        "أغلقت نافذته، لكنه ما زال يعمل، غالبًا بجانب الساعة",
+    ),
+    ("Right-click its icon there to exit it", "اضغط على أيقونته هناك بالزر الأيمن واختر الخروج"),
+    ("Look at its window", "انظر إلى نافذته"),
+    (
+        "It has no window any more, or it runs as administrator",
+        "إما أن نافذته لم تعد موجودة، أو أنه يعمل بصلاحيات المسؤول",
+    ),
+    ("Close it yourself", "أغلقه بنفسك"),
+    ("Save your work in it first", "احفظ عملك فيه أولًا"),
+    ("WhyLag? may not close programs yet", "لم تسمح بعد لبرنامج [WhyLag?] بإغلاق البرامج"),
+    (
+        "It only asks them to close, like a click on X",
+        "هو يطلب منها الإغلاق فقط، كأنك ضغطت على علامة الإغلاق",
+    ),
+    (
+        "WhyLag? may not change startup programs yet",
+        "لم تسمح بعد لبرنامج [WhyLag?] بتغيير برامج بدء التشغيل",
+    ),
+    (
+        "It only uses the same switch as Windows Settings",
+        "هو يستخدم فقط المفتاح نفسه الموجود في إعدادات ويندوز",
+    ),
+    (
+        "Do you allow it? You can turn it off again in Settings, under Permissions",
+        "هل تسمح بذلك؟ يمكنك إيقافه لاحقًا من الإعدادات، قسم الصلاحيات",
+    ),
+    ("Windows did not allow the change", "لم يسمح ويندوز بهذا التغيير"),
+    ("Why is the PC slow?", "لماذا الجهاز بطيء؟"),
+    ("The PC is busy and may be slow", "الجهاز مشغول وقد يكون بطيئًا"),
+    ("Click to see why and what you can do", "اضغط لتعرف السبب وما يمكنك فعله"),
+    ("Click to see what you can do", "اضغط لترى ما يمكنك فعله"),
+    ("Tell me when the PC is slow", "نبهني إذا كان الجهاز بطيئًا"),
+    ("Busy for a minute, and no game is open", "إذا بقي مشغولًا دقيقة ولم تكن في لعبة"),
+    ("Permissions", "الصلاحيات"),
+    ("Close programs", "إغلاق البرامج"),
+    ("Only when you click Close, and it asks first", "فقط عندما تضغط «أغلقه»، ويسألك قبلها"),
+    ("Change startup programs", "تغيير برامج بدء التشغيل"),
+    (
+        "Only those you switch. You can turn them on again",
+        "فقط ما تغيره أنت، ويمكنك إعادته متى شئت",
+    ),
+    (
+        "Off until you allow it. WhyLag? works without them too, and never needs administrator rights",
+        "متوقفة حتى تسمح بها. [WhyLag?] يعمل بدونها أيضًا، ولا يحتاج صلاحيات المسؤول أبدًا",
     ),
     ("Last 30 days", "آخر 30 يومًا"),
     ("Memory almost full", "الذاكرة شبه ممتلئة"),
@@ -361,6 +419,11 @@ const FIXED: &[(&str, &str)] = &[
     ("Memory was full", "الذاكرة كانت ممتلئة"),
     ("The CPU was too busy", "المعالج كان مشغولًا جدًا"),
     ("Graphics memory was full", "ذاكرة كرت الشاشة كانت ممتلئة"),
+    ("The processor slowed down", "المعالج خفض سرعته"),
+    ("Slow processor", "بطء المعالج"),
+    ("Heat or saving power can cause this", "قد يكون السبب الحرارة أو توفير الطاقة"),
+    ("Clean the dust out of the fans", "نظف المراوح من الغبار"),
+    ("On a laptop, plug in the charger", "وإذا كان لابتوب، وصله بالشاحن"),
     ("The graphics card was fully used", "كرت الشاشة كان يعمل بكامل طاقته"),
     ("The disk was too slow", "القرص كان بطيئًا جدًا"),
     ("The PC shut down suddenly", "انطفأ الجهاز فجأة"),
@@ -571,7 +634,12 @@ const FIXED: &[(&str, &str)] = &[
     ("Starts quietly, without this window", "يبدأ بهدوء، دون هذه النافذة"),
     ("Stay on top of other windows", "البقاء فوق النوافذ"),
     ("While it is small", "عندما تكون النافذة صغيرة"),
-    ("Colors", "الألوان"),
+    ("Theme", "الثيم"),
+    ("Violet", "بنفسجي"),
+    ("Blue", "أزرق"),
+    ("Mint", "نعناعي"),
+    ("Rose", "وردي"),
+    ("Colors", "المظهر"),
     ("Light", "فاتح"),
     ("Dark", "داكن"),
     ("Shortcut", "الاختصار"),
@@ -654,7 +722,6 @@ const FIXED: &[(&str, &str)] = &[
     ),
     ("Save it?", "هل تريد حفظه؟"),
     ("The file could not be saved", "تعذر حفظ الملف"),
-    ("Click to see all", "اضغط لرؤية الكل"),
     ("It slowed itself down", "خفض سرعته بنفسه"),
     ("Clean out dust and give the fans room", "نظف الغبار واترك مساحة للمراوح"),
     ("Click to see what happened", "اضغط لترى ما حدث"),
@@ -664,6 +731,7 @@ const FIXED: &[(&str, &str)] = &[
 /// Texts with something in them that changes. The first that fits counts, so
 /// the more exact ones come first.
 const PATTERNS: &[(&str, &str)] = &[
+    ("Another build of version {}. Your history and settings stay", "نسخة أخرى من الإصدار {0}. يبقى سجلك وإعداداتك"),
     // Times
     ("{}, {n} seconds earlier", "{0}، قبلها بـ {1:ثانية:ثانيتين:ثوان:ثانية}"),
     ("Jan {n}, {n}", "{0} يناير، {1}"),
@@ -742,6 +810,21 @@ const PATTERNS: &[(&str, &str)] = &[
         "الذاكرة والمعالج كانا كافيين في آخر {0:يوم:يومين:أيام:يومًا}",
     ),
     ("And {n} more", "و{0} غيرها"),
+    ("Memory {n} GB, processor {n}%", "الذاكرة [{0} GB]، المعالج [{1}%]"),
+    ("Waiting for {}", "بانتظار إغلاق {0}"),
+    ("{} is closed", "تم إغلاق {0}"),
+    ("{} is still open", "{0} ما زال مفتوحًا"),
+    ("{} still runs", "{0} ما زال يعمل"),
+    ("{} could not be closed", "تعذر إغلاق {0}"),
+    ("Close {}?", "هل تريد إغلاق {0}؟"),
+    (
+        "Free memory: {n} GB before, {n} GB now",
+        "الذاكرة المتاحة: كانت [{0} GB]، والآن [{1} GB]",
+    ),
+    (
+        "Processor: {n}% busy before, {n}% now",
+        "المعالج: كان مشغولًا بنسبة [{0}%]، والآن [{1}%]",
+    ),
     ("{} takes the most, {n} GB", "أكثر ما يستهلكها {0}، [{1} GB]"),
     (
         "{} keeps the processor busy, with {n}% on average",
@@ -792,6 +875,10 @@ const PATTERNS: &[(&str, &str)] = &[
         "لا شيء، إذا كنت تغلق {0}، فالبرامج قد تتجمد لحظة أثناء إغلاقها",
     ),
     ("CPU was {n}% busy for {}", "كان المعالج مشغولًا بنسبة [{0}%] لمدة {1}"),
+    (
+        "The processor had a lot to do, but ran at only {n}% of its normal speed for {}",
+        "كان المعالج مشغولًا، لكنه عمل بنسبة [{0}%] فقط من سرعته العادية لمدة {1}",
+    ),
     ("{} alone used {n}%", "{0} وحده استهلك [{1}%]"),
     ("Let {} finish its work, or close it", "دع {0} ينهي عمله، أو أغلقه"),
     ("Let {} finish, or pause it", "دع {0} ينتهي، أو أوقفه مؤقتًا"),
@@ -871,6 +958,12 @@ mod tests {
             say("CPU was 98% busy for 13 seconds, 5 seconds ago. a b.exe alone used 81%."),
             "كان المعالج مشغولًا بنسبة 98% لمدة 13 ثانية، قبل 5 ثوان. a b.exe وحده استهلك 81%."
         );
+        assert_eq!(
+            say("The processor had a lot to do, but ran at only 55% of its normal speed for 14 seconds, 5 seconds ago."),
+            "كان المعالج مشغولًا، لكنه عمل بنسبة 55% فقط من سرعته العادية لمدة 14 ثانية، قبل 5 ثوان."
+        );
+        let tip = "Heat or saving power can cause this. Clean the dust out of the fans. On a laptop, plug in the charger.";
+        assert!(!say(tip).contains(|c: char| c.is_ascii_alphabetic()));
         assert_eq!(
             say("game.exe stopped responding for about 2 seconds."),
             "توقف game.exe عن الاستجابة حوالي ثانيتين."
