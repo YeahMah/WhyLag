@@ -3,19 +3,24 @@
 Your PC, a game or an app froze? Press **Ctrl+Alt+W** and WhyLag tells you what
 happened and which program most likely caused it.
 
-- Watches CPU, memory and disk, and keeps only the last minute, in memory.
+- Watches CPU, memory, graphics card and disk, and keeps the last minute in memory.
+- Suggests one thing to try, and remembers which programs keep causing trouble.
+- Can notice freezes by itself, without interrupting you.
 - Names a program only when it clearly stands out. Otherwise it says "Not sure".
 - Only watches. It never closes or changes anything.
 - No driver, no administrator rights, and it never opens other programs or games.
-- No network access. Nothing leaves your PC.
+- Your data stays on your PC, in `%LOCALAPPDATA%\WhyLag`: past freezes and settings.
+- An internet check pings your router and 1.1.1.1 every
+  two seconds to tell a frozen game from a lost connection. Nothing else is sent, and you can
+  turn it off in Settings.
 
-It does not look at the graphics card, network or temperature yet, so freezes
-caused by those show up as "Not sure".
+It does not look at temperature, so freezes caused by heat show up as "Not sure".
 
 ## Use
 
-Run `dist/WhyLag.exe` (Windows 11, 64-bit). It stays next to the clock, where
-you can also exit it. Run it again to see the live readings.
+Run `dist/WhyLag.exe` (Windows 11, 64-bit). It stays next to the clock.
+Run it again to see the live readings, past freezes and settings, where you can
+also make it start with Windows or exit it.
 
 ## Build
 
@@ -27,7 +32,9 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 
 | File | What it does |
 |---|---|
-| `src/sampler.rs`, `src/disk.rs` | Take one reading per second |
+| `src/sampler.rs`, `disk.rs`, `gpu.rs`, `net.rs` | Take the readings |
+| `src/names.rs` | Turns process names into names people know |
 | `src/analyze.rs` | Decides what caused the freeze, with tests |
+| `src/log.rs`, `src/settings.rs` | Past freezes, choices, starting with Windows |
 | `src/main.rs`, `src/view.rs` | Shortcut, tray icon and window |
 | `examples/` | `probe` prints readings, `stress` creates harmless test load |

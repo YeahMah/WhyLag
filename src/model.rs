@@ -23,6 +23,24 @@ pub struct DiskUse {
     pub stuck: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuUse {
+    /// 0-100, the busiest part of the busiest card.
+    pub busy: f64,
+    pub vram_used: f64,
+    /// 0 when the card has no large memory of its own.
+    pub vram_total: f64,
+}
+
+/// Only present when the internet check is on and has worked before.
+#[derive(Clone, Copy, Debug)]
+pub struct NetUse {
+    /// Time until the answer. None: no answer.
+    pub ms: Option<f64>,
+    /// None when the router never answers pings.
+    pub router_ok: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
     /// Seconds since boot, not counting sleep, when the sample was taken.
@@ -53,6 +71,16 @@ pub struct Sample {
     pub top_io: Vec<Usage>,
     pub io_total: f64,
 
+    pub gpu: Option<GpuUse>,
+    /// 0-100 of the busiest part of the card.
+    pub top_gpu: Vec<Usage>,
+    /// Bytes of graphics card memory.
+    pub top_vram: Vec<Usage>,
+
+    pub net: Option<NetUse>,
+
+    /// The program in front.
+    pub front: Option<Arc<str>>,
     /// The program in front, if Windows says it is not responding.
     pub hung: Option<Arc<str>>,
 }
@@ -63,6 +91,10 @@ impl Sample {
             return 0.0;
         }
         100.0 * (1.0 - self.mem_avail as f64 / self.mem_total as f64)
+    }
+
+    pub fn gpu_percent(&self) -> f64 {
+        self.gpu.map_or(0.0, |g| g.busy)
     }
 
     pub fn disk_percent(&self) -> f64 {

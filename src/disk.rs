@@ -125,7 +125,9 @@ impl Disks {
                 .and_then(|d| d.query::<DISK_PERFORMANCE>(IOCTL_DISK_PERFORMANCE));
             if let (Some(a), Some(b)) = (&disk.previous, &now)
                 && let Some(u) = usage(a, b, &disk.label)
-                && worst.as_ref().is_none_or(|w| (u.stuck, u.busy) > (w.stuck, w.busy))
+                && worst
+                    .as_ref()
+                    .is_none_or(|w| (u.stuck, u.busy) > (w.stuck, w.busy))
             {
                 worst = Some(u);
             }

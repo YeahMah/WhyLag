@@ -2,14 +2,21 @@
 //! every process, so no other process is ever opened.
 
 use crate::{
+    analyze::STALL,
     disk::Disks,
-    model::{Sample, Usage},
+    gpu::Gpu,
+    model::{GpuUse, Sample, Usage},
+    names,
+    net::Net,
 };
 use std::{
     collections::{HashMap, VecDeque},
     ffi::c_void,
     mem::{size_of, transmute},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use windows::{
@@ -82,6 +89,8 @@ struct Seen {
     faults: u32,
     name: Arc<str>,
     round: u32,
+    /// More tries to learn the name of a service that is still starting.
+    retries: u8,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -90,6 +99,8 @@ struct Totals {
     ram: f64,
     commit: f64,
     io: f64,
+    gpu: f64,
+    vram: f64,
 }
 
 pub struct Sampler {
@@ -101,17 +112,14 @@ pub struct Sampler {
     last_t: f64,
     last_cpu: (u64, u64),
     cores: u32,
+    front: Option<Arc<str>>,
+    gpu: Gpu,
+    net: Net,
     ghost: Option<unsafe extern "system" fn(HWND) -> HWND>,
 }
 
-impl Default for Sampler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Sampler {
-    pub fn new() -> Self {
+    pub fn new(net: Net) -> Self {
         // When a program hangs, Windows puts a stand-in "ghost" window over
         // it. This finds the real window; without it we just skip the ghost.
         let ghost = unsafe {
@@ -129,6 +137,9 @@ impl Sampler {
             last_t: 0.0,
             last_cpu: (0, 0),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+            front: None,
+            gpu: Gpu::start(),
+            net,
             ghost,
         };
         sampler.sample(); // the first reading is only a starting point
@@ -159,20 +170,25 @@ impl Sampler {
             ..Default::default()
         };
 
-        let mut memory =
-            MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
             out.mem_total = memory.ullTotalPhys;
             out.mem_avail = memory.ullAvailPhys;
             out.commit_limit = memory.ullTotalPageFile;
-            out.commit_total = memory.ullTotalPageFile.saturating_sub(memory.ullAvailPageFile);
+            out.commit_total = memory
+                .ullTotalPageFile
+                .saturating_sub(memory.ullAvailPageFile);
         }
 
         if self.query_processes() {
             self.read_processes(&mut out, total_delta);
         }
         out.disk = self.disks.sample();
-        out.hung = self.hung_program();
+        out.net = self.net.latest();
+        self.look_at_front(&mut out);
         out
     }
 
@@ -201,6 +217,8 @@ impl Sampler {
         let first = self.round == 0;
         self.round = self.round.wrapping_add(1).max(1);
         self.totals.clear();
+        let gpu = self.gpu.latest();
+        let mut services = None;
         let mut faults = 0u64;
         let mut entry = self.buffer.as_ptr() as *const u8;
         loop {
@@ -215,11 +233,28 @@ impl Sampler {
                 let name = match self.seen.get_mut(&pid) {
                     Some(s) if s.create_time == p.create_time => {
                         (old_cpu, old_io, old_faults) = (s.cpu, s.io, s.faults);
+                        if s.retries > 0 {
+                            s.retries -= 1;
+                            let list = services.get_or_insert_with(names::services);
+                            if let Some(name) = list.get(&pid) {
+                                s.name = name.clone();
+                                s.retries = 0;
+                            }
+                        }
                         (s.cpu, s.io, s.faults, s.round) = (cpu, io, p.hard_faults, round);
                         s.name.clone()
                     }
                     _ => {
-                        let name = display_name(pid, &p.image_name);
+                        let (name, retries) = match display_name(pid, &p.image_name) {
+                            Some(name) => (name, 0),
+                            // Every Windows service runs as svchost.exe. Adding them
+                            // up would blame services that have nothing in common.
+                            None => match services.get_or_insert_with(names::services).get(&pid) {
+                                Some(name) => (name.clone(), 0),
+                                None => (format!("Windows service (PID {pid})").into(), 3),
+                            },
+                        };
+
                         self.seen.insert(
                             pid,
                             Seen {
@@ -229,6 +264,7 @@ impl Sampler {
                                 faults: p.hard_faults,
                                 name: name.clone(),
                                 round,
+                                retries,
                             },
                         );
                         name
@@ -244,6 +280,10 @@ impl Sampler {
                 }
                 total.ram += p.private_working_set as f64;
                 total.commit += p.private_bytes as f64;
+                if let Some(gpu) = &gpu {
+                    total.gpu += gpu.by_pid.get(&pid).unwrap_or(&0.0);
+                    total.vram += gpu.vram_by_pid.get(&pid).unwrap_or(&0.0);
+                }
             }
             if p.next_entry == 0 {
                 break;
@@ -259,27 +299,41 @@ impl Sampler {
         out.top_ram = top(&self.totals, |t| t.ram);
         out.top_commit = top(&self.totals, |t| t.commit);
         out.top_io = top(&self.totals, |t| t.io);
+        out.top_gpu = top(&self.totals, |t| t.gpu);
+        out.top_vram = top(&self.totals, |t| t.vram);
+        out.gpu = gpu.map(|g| GpuUse {
+            busy: g.busy,
+            vram_used: g.vram_used,
+            vram_total: g.vram_total,
+        });
     }
 
-    fn hung_program(&self) -> Option<Arc<str>> {
+    fn look_at_front(&mut self, out: &mut Sample) {
         unsafe {
             let mut window = GetForegroundWindow();
             if window.is_invalid() {
-                return None;
+                return;
             }
             let mut class = [0u16; 16];
             let len = GetClassNameW(window, &mut class) as usize;
-            if String::from_utf16_lossy(&class[..len]) == "Ghost" {
-                window = self.ghost?(window);
+            let ghost = String::from_utf16_lossy(&class[..len]) == "Ghost";
+            if ghost {
+                let Some(find) = self.ghost else { return };
+                window = find(window);
                 if window.is_invalid() {
-                    return None;
+                    return;
                 }
-            } else if !IsHungAppWindow(window).as_bool() {
-                return None;
             }
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
-            self.seen.get(&pid).map(|s| s.name.clone())
+            // Our own window says nothing about what was in use before it.
+            if pid != std::process::id() {
+                self.front = self.seen.get(&pid).map(|s| s.name.clone());
+                if ghost || IsHungAppWindow(window).as_bool() {
+                    out.hung = self.front.clone();
+                }
+            }
+            out.front = self.front.clone();
         }
     }
 }
@@ -295,27 +349,28 @@ fn top(totals: &HashMap<Arc<str>, Totals>, value: impl Fn(&Totals) -> f64) -> Ve
         best.insert(at, (name, v));
         best.truncate(TOP);
     }
-    best.into_iter().map(|(name, value)| Usage { name: name.clone(), value }).collect()
+    best.into_iter()
+        .map(|(name, value)| Usage {
+            name: name.clone(),
+            value,
+        })
+        .collect()
 }
 
-fn display_name(pid: u32, image: &UNICODE_STRING) -> Arc<str> {
+/// None for a service host, which needs a closer look.
+fn display_name(pid: u32, image: &UNICODE_STRING) -> Option<Arc<str>> {
     if pid == 4 {
-        return "Windows (System)".into();
+        return Some("Windows (System)".into());
     }
     if image.Buffer.is_null() || image.Length == 0 {
-        return format!("Process {pid}").into();
+        return Some(format!("Process {pid}").into());
     }
     // SAFETY: the name points into the buffer that Windows just filled.
     let name = unsafe {
         let units = std::slice::from_raw_parts(image.Buffer.0, image.Length as usize / 2);
         String::from_utf16_lossy(units)
     };
-    // Every Windows service runs as svchost.exe. Adding them up would blame
-    // services that have nothing to do with each other.
-    if name.eq_ignore_ascii_case("svchost.exe") {
-        return format!("Windows service (PID {pid})").into();
-    }
-    name.into()
+    (!name.eq_ignore_ascii_case("svchost.exe")).then(|| names::friendly(&name))
 }
 
 /// Seconds since boot, not counting sleep, so sleep never looks like a freeze.
@@ -326,15 +381,44 @@ fn now() -> f64 {
 }
 
 fn cpu_times() -> (u64, u64) {
-    let (mut idle, mut kernel, mut user) =
-        (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
     let _ = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) };
     let n = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
     (n(idle), n(kernel) + n(user)) // kernel time includes idle time
 }
 
-/// Starts the background thread that keeps the last minute of readings.
-pub fn start() -> History {
+/// Set when the PC wakes up. Readings from before say nothing about now.
+pub static WOKE_UP: AtomicBool = AtomicBool::new(false);
+
+/// Notices that a freeze happened and is over.
+#[derive(Default)]
+struct FreezeWatch {
+    frozen: f64,
+    calm: u32,
+}
+
+impl FreezeWatch {
+    fn over(&mut self, s: &Sample) -> bool {
+        if s.hung.is_some() || s.dt >= STALL {
+            self.frozen += s.dt;
+            self.calm = 0;
+            return false;
+        }
+        self.calm += 1;
+        if self.calm < 3 {
+            return false;
+        }
+        std::mem::take(&mut self.frozen) >= 2.0
+    }
+}
+
+/// Starts the background thread that keeps the last minute of readings and
+/// calls `freeze_over` with them shortly after a freeze ends.
+pub fn start(net: Net, freeze_over: impl Fn(&[Sample]) + Send + 'static) -> History {
     let history = History::default();
     let shared = history.clone();
     std::thread::Builder::new()
@@ -342,17 +426,65 @@ pub fn start() -> History {
         .spawn(move || {
             // The work is tiny, but it has to run while other programs hog the CPU.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-            let mut sampler = Sampler::new();
+            let mut sampler = Sampler::new(net);
+            let mut watch = FreezeWatch::default();
             loop {
                 std::thread::sleep(INTERVAL);
                 let sample = sampler.sample();
                 let mut history = shared.lock().unwrap();
-                while history.front().is_some_and(|s| s.t < sample.t - HISTORY_SECS) {
+                if WOKE_UP.swap(false, Ordering::Relaxed) {
+                    history.clear();
+                    watch = FreezeWatch::default();
+                    continue;
+                }
+                while history
+                    .front()
+                    .is_some_and(|s| s.t < sample.t - HISTORY_SECS)
+                {
                     history.pop_front();
                 }
+                let over = watch.over(&sample);
                 history.push_back(sample);
+                if over {
+                    let samples: Vec<Sample> = history.iter().cloned().collect();
+                    drop(history);
+                    freeze_over(&samples);
+                }
             }
         })
         .expect("could not start the sampler thread");
     history
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_freeze_is_reported_once_after_it_ends() {
+        let run = |freeze: &[(f64, bool)]| {
+            let mut watch = FreezeWatch::default();
+            let calm = [(1.0, false); 6];
+            calm.iter()
+                .chain(freeze)
+                .chain(&calm)
+                .filter(|(dt, hung)| {
+                    let hung = hung.then(|| "game.exe".into());
+                    watch.over(&Sample {
+                        dt: *dt,
+                        hung,
+                        ..Default::default()
+                    })
+                })
+                .count()
+        };
+        assert_eq!(run(&[]), 0);
+        assert_eq!(run(&[(1.0, true)]), 0); // too short to matter
+        assert_eq!(run(&[(1.0, true); 5]), 1);
+        assert_eq!(run(&[(6.0, false)]), 1); // the whole PC stalled
+        assert_eq!(
+            run(&[(1.0, true), (1.0, false), (1.0, true), (1.0, true)]),
+            1
+        );
+    }
 }

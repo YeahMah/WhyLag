@@ -1,7 +1,10 @@
 //! Turns the last minute of readings into an answer. A program is named only
 //! when it clearly stands out; otherwise the answer is "Not sure".
 
-use crate::model::{Sample, Usage};
+use crate::{
+    model::{Sample, Usage},
+    names::part_of_windows,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidence {
@@ -19,11 +22,53 @@ pub enum Verdict {
     NotSure,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Memory,
+    Cpu,
+    GraphicsMemory,
+    Graphics,
+    Disk,
+    Network,
+    Unknown,
+}
+
+impl Cause {
+    const ALL: [Self; 7] = [
+        Self::Memory,
+        Self::Cpu,
+        Self::GraphicsMemory,
+        Self::Graphics,
+        Self::Disk,
+        Self::Network,
+        Self::Unknown,
+    ];
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Memory => "Memory",
+            Self::Cpu => "CPU",
+            Self::GraphicsMemory => "Graphics memory",
+            Self::Graphics => "Graphics card",
+            Self::Disk => "Disk",
+            Self::Network => "Internet",
+            Self::Unknown => "Cause unknown",
+        }
+    }
+
+    pub fn from_text(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.text() == text)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Report {
     pub verdict: Verdict,
+    pub cause: Cause,
     /// Short sentences with the evidence.
     pub details: Vec<String>,
+    /// One thing the user could try.
+    pub tip: Option<String>,
 }
 
 /// Less history than this proves nothing.
@@ -31,7 +76,7 @@ const MIN_HISTORY: f64 = 5.0;
 /// Pressure shorter than this is normal and not felt as a freeze.
 const MIN_EPISODE: f64 = 2.5;
 /// One reading is due every second. A gap this long means the PC stalled.
-const STALL: f64 = 3.0;
+pub const STALL: f64 = 3.0;
 /// Pressure that ended longer ago than this is weaker evidence.
 const RECENT: f64 = 20.0;
 /// Windows needs about 5 s to call a program hung, so look back further.
@@ -42,8 +87,14 @@ const COMMIT_FULL: f64 = 0.95;
 const PAGING: f64 = 300.0; // hard faults per second
 const DISK_BUSY: f64 = 90.0;
 const DISK_SLOW_MS: f64 = 25.0;
+const GPU_FULL: f64 = 95.0;
+const VRAM_FULL: f64 = 0.95;
+const NET_EPISODE: f64 = 4.0;
+const NET_SLOW_MS: f64 = 250.0;
 
 struct Finding {
+    cause: Cause,
+    tip: Option<String>,
     who: Option<(String, Confidence)>,
     text: String,
 }
@@ -53,12 +104,17 @@ pub fn analyze(samples: &[Sample]) -> Report {
     let Some(last) = samples.last().filter(|_| covered >= MIN_HISTORY) else {
         return Report {
             verdict: Verdict::NotSure,
+            cause: Cause::Unknown,
+            tip: None,
             details: vec!["WhyLag just started and has not seen enough yet.".into()],
         };
     };
 
     let hung = episode(samples, 0.0, |s| s.hung.is_some());
-    let stall = samples.iter().rposition(|s| s.dt >= STALL).map(|i| &samples[i..=i]);
+    let stall = samples
+        .iter()
+        .rposition(|s| s.dt >= STALL)
+        .map(|i| &samples[i..=i]);
 
     // If we know when the freeze was, only pressure around that time counts.
     let around = [hung, stall]
@@ -66,19 +122,24 @@ pub fn analyze(samples: &[Sample]) -> Report {
         .flatten()
         .map(|e| (start(e) - HUNG_LOOKBACK, e[e.len() - 1].t))
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
-    let relevant = |e: &&[Sample]| {
-        around.is_none_or(|(from, to)| e[e.len() - 1].t >= from && start(e) <= to)
-    };
+    let relevant =
+        |e: &&[Sample]| around.is_none_or(|(from, to)| e[e.len() - 1].t >= from && start(e) <= to);
 
     let memory = episode(samples, MIN_EPISODE, |s| ram_full(s) || commit_full(s));
     let cpu = episode(samples, MIN_EPISODE, |s| s.cpu >= CPU_FULL);
+    let vram = episode(samples, MIN_EPISODE, vram_full);
+    let gpu = episode(samples, MIN_EPISODE, |s| s.gpu_percent() >= GPU_FULL);
     let disk = episode(samples, MIN_EPISODE, disk_slow);
+    let net = episode(samples, NET_EPISODE, net_bad);
 
     // Memory first: running out of it also makes the CPU and disk busy.
     let mut findings: Vec<Finding> = [
         memory.filter(relevant).map(|e| memory_finding(e, last.t)),
         cpu.filter(relevant).map(|e| cpu_finding(e, last.t)),
+        vram.filter(relevant).map(|e| vram_finding(e, last.t)),
+        gpu.filter(relevant).map(|e| gpu_finding(e, last.t)),
         disk.filter(relevant).map(|e| disk_finding(e, last.t)),
+        net.filter(relevant).map(|e| net_finding(e, last.t)),
     ]
     .into_iter()
     .flatten()
@@ -102,20 +163,44 @@ pub fn analyze(samples: &[Sample]) -> Report {
     let culprit = findings.first().and_then(|f| f.who.clone());
     details.extend(findings.iter().map(|f| f.text.clone()));
     if findings.is_empty() {
-        details.push("CPU, memory and disk all looked normal.".into());
+        let mut normal = vec!["CPU", "memory"];
+        if samples.iter().any(|s| s.gpu.is_some()) {
+            normal.push("graphics card");
+        }
+        if samples.iter().any(|s| s.net.is_some()) {
+            normal.push("internet");
+        }
+        details.push(format!("{} and disk all looked normal.", normal.join(", ")));
+
         if let (Some(name), Some(e)) = (&frozen, hung)
             && average(e, |s| &s.top_cpu, name) * last.cores as f64 >= 80.0
         {
-            details.push(format!("{name} was keeping at least one CPU core busy meanwhile."));
+            details.push(format!(
+                "{name} was keeping at least one CPU core busy meanwhile."
+            ));
         }
     }
 
+    let cause = findings.first().map_or(Cause::Unknown, |f| f.cause);
+    let mut tip = findings.first().and_then(|f| f.tip.clone());
+    if let (None, Some(name)) = (&tip, &frozen) {
+        tip = Some(if part_of_windows(name) {
+            "Give it a minute. If it does not come back, restart the PC.".into()
+        } else {
+            format!("Give {name} a minute. If it stays frozen, close it in Task Manager.")
+        });
+    }
     let verdict = match (culprit, frozen) {
         (Some((name, confidence)), _) => Verdict::Culprit(name, confidence),
         (None, Some(name)) => Verdict::Froze(name.to_string()),
         (None, None) => Verdict::NotSure,
     };
-    Report { verdict, details }
+    Report {
+        verdict,
+        cause,
+        details,
+        tip,
+    }
 }
 
 fn ram_full(s: &Sample) -> bool {
@@ -135,6 +220,29 @@ fn disk_slow(s: &Sample) -> bool {
         .is_some_and(|d| d.stuck || (d.busy >= DISK_BUSY && d.latency_ms >= DISK_SLOW_MS))
 }
 
+fn vram_full(s: &Sample) -> bool {
+    s.gpu
+        .is_some_and(|g| g.vram_total > 0.0 && g.vram_used >= VRAM_FULL * g.vram_total)
+}
+
+fn net_bad(s: &Sample) -> bool {
+    s.net
+        .is_some_and(|n| n.ms.is_none_or(|ms| ms >= NET_SLOW_MS))
+}
+
+/// Never suggests closing a part of Windows.
+fn tip_for(name: &str, tip: impl FnOnce() -> String) -> String {
+    match name {
+        "Windows Defender" => "Windows Defender is probably scanning. Let it finish.".into(),
+        "Windows Update installer" => "Windows is installing updates. Let it finish.".into(),
+        _ if part_of_windows(name) => {
+            "This is part of Windows, so do not close it. If it keeps happening, restart the PC."
+                .into()
+        }
+        _ => tip(),
+    }
+}
+
 fn cpu_finding(e: &[Sample], now: f64) -> Finding {
     let total = weighted(e, |s| s.cpu);
     let mut text = format!("CPU was {total:.0}% busy for {}{}.", secs(e), ago(e, now));
@@ -151,7 +259,16 @@ fn cpu_finding(e: &[Sample], now: f64) -> Finding {
     if who.is_none() {
         text += " No single program stood out.";
     }
-    Finding { who, text }
+    let tip = match &who {
+        Some((name, _)) => tip_for(name, || format!("Let {name} finish its work, or close it.")),
+        None => "Close programs you are not using.".into(),
+    };
+    Finding {
+        cause: Cause::Cpu,
+        tip: Some(tip),
+        who,
+        text,
+    }
 }
 
 fn memory_finding(e: &[Sample], now: f64) -> Finding {
@@ -162,7 +279,10 @@ fn memory_finding(e: &[Sample], now: f64) -> Finding {
         let peak = e.iter().map(Sample::mem_percent).fold(0.0, f64::max);
         format!("Memory was {peak:.0}% full{}.", ago(e, now))
     } else {
-        format!("Windows almost ran out of memory it can promise to programs{}.", ago(e, now))
+        format!(
+            "Windows almost ran out of memory it can promise to programs{}.",
+            ago(e, now)
+        )
     };
     if paging {
         text += " Programs had to wait while Windows moved memory from disk.";
@@ -177,19 +297,163 @@ fn memory_finding(e: &[Sample], now: f64) -> Finding {
         if share < 0.25 || used < 1.5 * second {
             return None;
         }
-        let confidence = if paging && share >= 0.4 { Confidence::High } else { Confidence::Medium };
+        let confidence = if paging && share >= 0.4 {
+            Confidence::High
+        } else {
+            Confidence::Medium
+        };
         text += &format!(" {name} was using {:.1} GB.", used / GB);
         Some((name, aged(confidence, e, now)))
     });
     if who.is_none() {
         text += " No single program stood out.";
     }
-    Finding { who, text }
+    let tip = match &who {
+        Some((name, _)) => tip_for(name, || match browser(name) {
+            true => format!("Close some tabs in {name}."),
+            false => format!("Save your work, then restart {name} to free its memory."),
+        }),
+        None => "Close programs you are not using.".into(),
+    };
+    Finding {
+        cause: Cause::Memory,
+        tip: Some(tip),
+        who,
+        text,
+    }
+}
+
+fn browser(name: &str) -> bool {
+    [
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    ]
+    .iter()
+    .any(|b| name.eq_ignore_ascii_case(b))
+}
+
+/// The program in front for most of the stretch.
+fn in_front(e: &[Sample]) -> Option<&str> {
+    e[e.len() / 2].front.as_deref()
+}
+
+fn vram_finding(e: &[Sample], now: f64) -> Finding {
+    let total = e
+        .iter()
+        .rev()
+        .find_map(|s| s.gpu)
+        .map_or(1.0, |g| g.vram_total);
+    let mut text = format!("Graphics card memory was full{}.", ago(e, now));
+    let who = leader(e, |s| &s.top_vram).and_then(|(name, used, second)| {
+        if used < 0.4 * total || used < 1.5 * second {
+            return None;
+        }
+        text += &format!(
+            " {name} was using {:.1} of {:.0} GB.",
+            used / GB,
+            total / GB
+        );
+        Some((name, aged(Confidence::Medium, e, now)))
+    });
+    if who.is_none() {
+        text += " No single program stood out.";
+    }
+    let tip = "In the game, lower the texture quality, and close other programs that draw a lot.";
+    Finding {
+        cause: Cause::GraphicsMemory,
+        tip: Some(tip.into()),
+        who,
+        text,
+    }
+}
+
+fn gpu_finding(e: &[Sample], now: f64) -> Finding {
+    let total = weighted(e, Sample::gpu_percent);
+    let mut text = format!(
+        "The graphics card was {total:.0}% busy for {}{}.",
+        secs(e),
+        ago(e, now)
+    );
+    let mut tip = "Close programs that draw a lot, such as videos or games.".to_string();
+    let who = leader(e, |s| &s.top_gpu).and_then(|(name, used, _)| {
+        if used < 0.5 * total {
+            return None;
+        }
+        text += &format!(" {name} used {used:.0}%.");
+        if in_front(e) == Some(name.as_str()) {
+            // Games use all of the card on purpose, so this proves nothing.
+            text += " That is normal for many games, but it can feel like lag.";
+            tip = format!("Try lower graphics settings or a frame rate limit in {name}.");
+            return None;
+        }
+        tip = tip_for(&name, || format!("Close {name} while you play."));
+        Some((name, aged(Confidence::Medium, e, now)))
+    });
+    Finding {
+        cause: Cause::Graphics,
+        tip: Some(tip),
+        who,
+        text,
+    }
+}
+
+fn net_finding(e: &[Sample], now: f64) -> Finding {
+    let lost: Vec<_> = e
+        .iter()
+        .filter_map(|s| s.net)
+        .filter(|n| n.ms.is_none())
+        .collect();
+    let count = |ok| lost.iter().filter(|n| n.router_ok == Some(ok)).count();
+    let (name, text, tip) = if lost.len() * 2 < e.len() {
+        let peak = e.iter().filter_map(|s| s.net?.ms).fold(0.0, f64::max);
+        (
+            "Internet connection",
+            format!("The internet was slow{}, up to {peak:.0} ms.", ago(e, now)),
+            "Pause downloads and uploads, or use a cable instead of Wi-Fi.",
+        )
+    } else if count(false) > count(true) {
+        (
+            "Router or Wi-Fi",
+            format!("The router stopped answering{}.", ago(e, now)),
+            "Move closer to the router, use a cable, or restart the router.",
+        )
+    } else if count(true) > 0 {
+        (
+            "Internet connection",
+            format!(
+                "The internet dropped{}, but your router was fine.",
+                ago(e, now)
+            ),
+            "The problem is probably at your internet provider.",
+        )
+    } else {
+        (
+            "Internet connection",
+            format!("The internet dropped{}.", ago(e, now)),
+            "Check the router, then your internet provider.",
+        )
+    };
+    let who = Some((name.to_string(), aged(Confidence::Medium, e, now)));
+    Finding {
+        cause: Cause::Network,
+        tip: Some(tip.into()),
+        who,
+        text,
+    }
 }
 
 fn disk_finding(e: &[Sample], now: f64) -> Finding {
-    let label = e.iter().rev().find_map(|s| s.disk.as_ref()).map_or("", |d| d.label.as_str());
-    let mut text = if e.iter().any(|s| s.disk.as_ref().is_some_and(|d| d.stuck)) {
+    let stuck = e.iter().any(|s| s.disk.as_ref().is_some_and(|d| d.stuck));
+    let label = e
+        .iter()
+        .rev()
+        .find_map(|s| s.disk.as_ref())
+        .map_or("", |d| d.label.as_str());
+    let mut text = if stuck {
         format!("Disk {label} stopped answering{}.", ago(e, now))
     } else {
         let ms = weighted(e, |s| s.disk.as_ref().map_or(0.0, |d| d.latency_ms));
@@ -207,13 +471,26 @@ fn disk_finding(e: &[Sample], now: f64) -> Finding {
         if disk <= 0.0 || used < 0.5 * disk || used < 0.6 * all {
             return None;
         }
-        text += &format!(" {name} was reading and writing the most ({:.0} MB/s).", used / 1e6);
+        text += &format!(
+            " {name} was reading and writing the most ({:.0} MB/s).",
+            used / 1e6
+        );
         Some((name, aged(Confidence::Medium, e, now)))
     });
     if who.is_none() {
         text += " It is not clear which program caused it.";
     }
-    Finding { who, text }
+    let tip = match &who {
+        _ if stuck => "Back up your files. A disk that stops answering may be failing.".into(),
+        Some((name, _)) => tip_for(name, || format!("Let {name} finish, or pause it.")),
+        None => "Wait for copies, downloads and updates to finish.".into(),
+    };
+    Finding {
+        cause: Cause::Disk,
+        tip: Some(tip),
+        who,
+        text,
+    }
 }
 
 const GB: f64 = (1u64 << 30) as f64;
@@ -255,7 +532,12 @@ fn weighted(e: &[Sample], value: impl Fn(&Sample) -> f64) -> f64 {
 }
 
 fn average(e: &[Sample], list: impl Fn(&Sample) -> &Vec<Usage>, name: &str) -> f64 {
-    weighted(e, |s| list(s).iter().find(|u| &*u.name == name).map_or(0.0, |u| u.value))
+    weighted(e, |s| {
+        list(s)
+            .iter()
+            .find(|u| &*u.name == name)
+            .map_or(0.0, |u| u.value)
+    })
 }
 
 /// The biggest user over the stretch, its average, and the runner-up's average.
@@ -263,8 +545,10 @@ fn leader(e: &[Sample], list: impl Fn(&Sample) -> &Vec<Usage>) -> Option<(String
     let mut names: Vec<&str> = e.iter().flat_map(|s| list(s)).map(|u| &*u.name).collect();
     names.sort_unstable();
     names.dedup();
-    let mut all: Vec<(&str, f64)> =
-        names.into_iter().map(|n| (n, average(e, &list, n))).collect();
+    let mut all: Vec<(&str, f64)> = names
+        .into_iter()
+        .map(|n| (n, average(e, &list, n)))
+        .collect();
     all.sort_by(|a, b| b.1.total_cmp(&a.1));
     let (name, used) = *all.first()?;
     Some((name.to_string(), used, all.get(1).map_or(0.0, |s| s.1)))
@@ -284,16 +568,25 @@ fn secs(e: &[Sample]) -> String {
 
 fn ago(e: &[Sample], now: f64) -> String {
     let ago = now - e[e.len() - 1].t;
-    if ago < 3.0 { String::new() } else { format!(", {ago:.0} seconds ago") }
+    if ago < 3.0 {
+        String::new()
+    } else {
+        format!(", {ago:.0} seconds ago")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::DiskUse;
+    use crate::model::{DiskUse, GpuUse, NetUse};
 
     fn uses(list: &[(&str, f64)]) -> Vec<Usage> {
-        list.iter().map(|(n, v)| Usage { name: (*n).into(), value: *v }).collect()
+        list.iter()
+            .map(|(n, v)| Usage {
+                name: (*n).into(),
+                value: *v,
+            })
+            .collect()
     }
 
     /// A quiet minute on a 16 GB PC, then changed by `edit(second, sample)`.
@@ -489,6 +782,112 @@ mod tests {
             }
         }));
         assert_eq!(r.verdict, Verdict::Froze("game.exe".into()));
+    }
+
+    fn busy_card(s: &mut Sample, front: &str) {
+        s.front = Some(front.into());
+        s.gpu = Some(GpuUse {
+            busy: 99.0,
+            vram_used: 4.0 * GB,
+            vram_total: 12.0 * GB,
+        });
+        s.top_gpu = uses(&[("render.exe", 90.0), ("dwm", 5.0)]);
+    }
+
+    #[test]
+    fn background_program_filling_the_graphics_card() {
+        let r = analyze(&minute(|i, s| {
+            if i > 50 {
+                busy_card(s, "game.exe");
+            }
+        }));
+        assert_eq!(r.verdict, culprit("render.exe", Confidence::Medium));
+        assert_eq!(r.cause, Cause::Graphics);
+    }
+
+    #[test]
+    fn a_game_using_the_whole_graphics_card_is_not_blamed() {
+        let r = analyze(&minute(|i, s| {
+            if i > 50 {
+                busy_card(s, "render.exe");
+            }
+        }));
+        assert_eq!(r.verdict, Verdict::NotSure);
+        assert!(r.details[0].contains("normal for many games"));
+    }
+
+    #[test]
+    fn full_graphics_memory() {
+        let full = |total: f64| {
+            analyze(&minute(|i, s| {
+                if i > 50 {
+                    let (vram_used, vram_total) = (11.8 * GB, total);
+                    s.gpu = Some(GpuUse {
+                        busy: 60.0,
+                        vram_used,
+                        vram_total,
+                    });
+                    s.top_vram = uses(&[("game.exe", 9.0 * GB), ("chrome.exe", 1.0 * GB)]);
+                }
+            }))
+        };
+        assert_eq!(
+            full(12.0 * GB).verdict,
+            culprit("game.exe", Confidence::Medium)
+        );
+        assert_eq!(full(0.0).verdict, Verdict::NotSure); // size unknown
+    }
+
+    #[test]
+    fn internet_problems_say_where() {
+        let with = |net: NetUse| {
+            analyze(&minute(|i, s| {
+                s.net = Some(NetUse {
+                    ms: Some(15.0),
+                    router_ok: Some(true),
+                });
+                if (45..55).contains(&i) {
+                    s.net = Some(net);
+                }
+            }))
+        };
+        let r = with(NetUse {
+            ms: None,
+            router_ok: Some(true),
+        });
+        assert_eq!(
+            r.verdict,
+            culprit("Internet connection", Confidence::Medium)
+        );
+        let r = with(NetUse {
+            ms: None,
+            router_ok: Some(false),
+        });
+        assert_eq!(r.verdict, culprit("Router or Wi-Fi", Confidence::Medium));
+        let r = with(NetUse {
+            ms: Some(400.0),
+            router_ok: Some(true),
+        });
+        assert!(r.details[0].contains("up to 400 ms"));
+        let r = with(NetUse {
+            ms: Some(60.0),
+            router_ok: Some(true),
+        });
+        assert_eq!(
+            r.details,
+            ["CPU, memory, internet and disk all looked normal."]
+        );
+    }
+
+    #[test]
+    fn never_suggests_closing_windows() {
+        let r = analyze(&minute(|i, s| {
+            if i > 50 {
+                s.cpu = 99.0;
+                s.top_cpu = uses(&[("Windows service: Themes", 95.0)]);
+            }
+        }));
+        assert!(r.tip.unwrap().contains("do not close it"));
     }
 
     #[test]
