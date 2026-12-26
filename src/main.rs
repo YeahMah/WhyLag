@@ -13,8 +13,11 @@ use std::{
 };
 use view::{Action, Page, View};
 use whylag::{
-    analyze::analyze,
+    analyze::{Verdict, analyze_with, sudden_shutdown},
+    apps, events, export,
+    feedback::{self, Answer},
     games,
+    health::{self, Checkup},
     install::{self, Opened, version},
     log::{self, Entry},
     model::Sample,
@@ -74,6 +77,10 @@ const WM_SHOW_AGAIN: u32 = WM_APP + 2;
 const WM_FROZE: u32 = WM_APP + 3;
 /// Something else to tell the user is in the list of alerts.
 const WM_ALERT: u32 = WM_APP + 4;
+/// The name or icon of a program was found.
+const WM_PROGRAM: u32 = WM_APP + 5;
+/// The checkup is done.
+const WM_CHECKED: u32 = WM_APP + 6;
 const MENU_SHOW: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_LIVE: usize = 3;
@@ -112,6 +119,8 @@ struct App {
     /// The choices, for the sampler.
     shared: Arc<Mutex<Settings>>,
     alerts: Arc<Mutex<Vec<Alert>>>,
+    /// The result of the checkup, from the thread that made it.
+    checked: Arc<Mutex<Option<Checkup>>>,
     /// A freeze was noticed that the user has not looked at yet.
     unseen: bool,
     /// Freezes the user was not told about yet: the time of the last, and how many.
@@ -230,7 +239,12 @@ fn main() -> windows::core::Result<()> {
         )?;
 
         settings::refresh_startup();
-        let choices = Settings::load();
+        let mut choices = Settings::load();
+        let target = window.0 as isize;
+        apps::start(move || {
+            let _ = PostMessageW(Some(HWND(target as _)), WM_PROGRAM, WPARAM(0), LPARAM(0));
+        });
+        look_for_shutdown(target, &mut choices);
         let shortcut_ok = register(window, &choices);
         let net = Net::start(choices.net);
         let stutter = Stutter::start(choices.stutter, choices.stutter_ms);
@@ -238,7 +252,6 @@ fn main() -> windows::core::Result<()> {
         let alerts = Arc::new(Mutex::new(Vec::new()));
         prune(choices.keep_days);
         let (current, waiting) = (shared.clone(), alerts.clone());
-        let target = window.0 as isize;
         let (history, playing) = sampler::start(net.clone(), stutter.clone(), move |event| {
             let choices = *current.lock().unwrap();
             let window = Some(HWND(target as _));
@@ -249,7 +262,7 @@ fn main() -> windows::core::Result<()> {
             };
             match event {
                 Event::Froze(samples) if choices.auto => {
-                    let report = analyze(samples);
+                    let report = analyze_with(samples, &events::around(samples, log::now()));
                     if let Some(time) = log::add(Entry::new(&report, true), &report, samples) {
                         // A program that froze while closing is nothing to worry about.
                         let tell = report.lasted > 0.0 && !report.closed;
@@ -261,7 +274,8 @@ fn main() -> windows::core::Result<()> {
                 Event::MemoryFull(most) if choices.warn_memory => {
                     let text = most.map_or("Close programs you do not need.".into(), |u| {
                         let gb = u.value / (1u64 << 30) as f64;
-                        format!("{} uses the most, {gb:.1} GB. Click to see all.", u.name)
+                        let name = apps::show(&u.name);
+                        format!("{name} uses the most, {gb:.1} GB. Click to see all.")
                     });
                     alert("Memory is almost full".into(), &text, Told::Live, true);
                 }
@@ -272,7 +286,11 @@ fn main() -> windows::core::Result<()> {
                 }
                 Event::Played(session) => {
                     if choices.sum_up {
-                        alert(session.name.clone(), &session.about(), Told::Games, false);
+                        let mut text = session.about();
+                        if let Some(compared) = session.compared(&games::read()) {
+                            text = format!("{compared}. {text}");
+                        }
+                        alert(apps::show(&session.name), &text, Told::Games, false);
                     }
                     if choices.games {
                         games::add(session);
@@ -290,6 +308,7 @@ fn main() -> windows::core::Result<()> {
             stutter,
             shared,
             alerts,
+            checked: Default::default(),
             unseen: false,
             waiting: None,
             told: None,
@@ -319,6 +338,31 @@ fn main() -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Adds a sudden shutdown since the last look to the history.
+fn look_for_shutdown(window: isize, choices: &mut Settings) {
+    const DAY: u32 = 24 * 3600;
+    let now = log::now() as u32;
+    let since = match choices.checked {
+        0 => now - DAY,
+        last => last,
+    };
+    choices.checked = now;
+    choices.save();
+    if !choices.auto {
+        return;
+    }
+    // Windows is busy right after it started, so nothing waits for this.
+    std::thread::spawn(move || {
+        let Some((time, code)) = events::sudden_shutdown(since as u64) else { return };
+        let report = sudden_shutdown(code);
+        let entry = Entry { time, ..Entry::new(&report, true) };
+        if let Some(time) = log::add(entry, &report, &[]) {
+            let window = Some(HWND(window as _));
+            let _ = unsafe { PostMessageW(window, WM_FROZE, WPARAM(1), LPARAM(time as isize)) };
+        }
+    });
 }
 
 fn open_installed() {
@@ -388,6 +432,10 @@ fn open(window: HWND, page: Page) {
                 app.view.load_history();
                 fill_report(app);
             }
+            Page::Checkup => {
+                let samples = app.samples();
+                app.view.set_slow(&samples);
+            }
             Page::Settings => app.view.startup = settings::starts_with_windows(),
             Page::Report | Page::Welcome | Page::Install => {}
         }
@@ -395,12 +443,42 @@ fn open(window: HWND, page: Page) {
     if page == Page::History {
         seen(window);
     }
+    let live = with_app(|app| app.view.settings.mode == 2 && app.view.checkup.is_none());
+    if page == Page::Checkup || page == Page::Live && live == Some(true) {
+        check_up(window);
+    }
     present(window);
     if page == Page::Live {
         unsafe { SetTimer(Some(window), LIVE_TIMER, 1000, None) };
     } else {
         stop_live(window);
     }
+}
+
+/// Looks at the PC on another thread, because a slow disk can take its time.
+fn check_up(window: HWND) {
+    let Some(result) = with_app(|app| app.checked.clone()) else { return };
+    let window = window.0 as isize;
+    std::thread::spawn(move || {
+        let checkup = health::check();
+        *result.lock().unwrap() = Some(checkup);
+        let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_CHECKED, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+/// Keeps what the user said about the open report.
+fn answer(window: HWND, answer: Answer) {
+    with_app(|app| {
+        let Some((report, samples, time)) = app.view.open_report() else { return };
+        if answer == Answer::Missed {
+            // It was not saved, because nothing was noticed.
+            let entry = Entry { time, ..Entry::new(report, false) };
+            log::add(entry, report, samples);
+        }
+        feedback::give(time, answer);
+        app.view.load_history();
+    });
+    present(window);
 }
 
 /// The large window shows a report next to the past freezes.
@@ -421,7 +499,8 @@ fn explain(window: HWND, age: i32) {
         let now = all.last()?.t;
         let samples = minute_until(all, now - age as f64 + AFTER).to_vec();
         let time = log::now().saturating_sub((now - samples.last()?.t).round() as u64);
-        app.view.show_report(analyze(&samples), samples, time);
+        let report = analyze_with(&samples, &events::around(&samples, time));
+        app.view.show_report(report, samples, time);
         Some(())
     });
     if done.flatten().is_some() {
@@ -436,10 +515,13 @@ fn investigate(window: HWND) {
     stop_capture(window);
     with_app(|app| {
         let samples = last_minute(&app.samples()).to_vec();
-        let report = analyze(&samples);
+        let report = analyze_with(&samples, &events::around(&samples, log::now()));
         let entry = Entry::new(&report, false);
         let time = entry.time;
-        log::add(entry, &report, &samples);
+        // Without a freeze there is nothing to remember.
+        if report.verdict != Verdict::Nothing {
+            log::add(entry, &report, &samples);
+        }
         app.view.show_report(report, samples, time);
     });
     seen(window);
@@ -519,9 +601,13 @@ fn try_notice(window: HWND) {
     let frozen = with_app(|app| app.waiting.take()).flatten();
     let freeze = frozen.and_then(|(time, count)| {
         let (report, _) = saved::load(time)?;
-        let name = report.frozen.as_deref().unwrap_or("The PC");
+        let name = report.frozen.as_deref().map_or("The PC".into(), apps::show);
         Some(Alert {
-            title: format!("{name} froze for about {:.0} seconds", report.lasted),
+            title: if report.lasted > 0.0 {
+                format!("{name} froze for about {:.0} seconds", report.lasted)
+            } else {
+                report.title().1.into()
+            },
             text: match count {
                 1 => "Click to see what happened.".to_string(),
                 n => format!("There were {n} freezes. Click to see the last one."),
@@ -642,7 +728,21 @@ fn act(window: HWND, action: Action) {
     match action {
         Action::Live => return open(window, Page::Live),
         Action::History => return open(window, Page::History),
+        Action::Checkup => return open(window, Page::Checkup),
         Action::Settings => return open(window, Page::Settings),
+        Action::Games => {
+            open(window, Page::History);
+            with_app(|app| app.view.set_list(2));
+        }
+        Action::Look(look) => {
+            with_app(|app| app.view.set_look(look));
+        }
+        Action::GoTo(place) => {
+            let address = HSTRING::from(place.address());
+            unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) };
+            return;
+        }
+        Action::Answer(given) => return answer(window, given),
         Action::Open(time) => return open_saved(window, time),
         Action::Welcome => return open(window, Page::Welcome),
         Action::Install => return install_now(window),
@@ -695,6 +795,7 @@ fn act(window: HWND, action: Action) {
             }
             return;
         }
+        Action::Export => return export_now(window),
         Action::Group(group) => {
             stop_capture(window);
             with_app(|app| app.view.set_group(group));
@@ -715,6 +816,7 @@ fn act(window: HWND, action: Action) {
             with_app(|app| {
                 let choices = &mut app.view.settings;
                 let switch = match action {
+                    Action::ToggleAll => &mut choices.show_all,
                     Action::ToggleNet => &mut choices.net,
                     Action::ToggleStutter => &mut choices.stutter,
                     Action::ToggleNotify => &mut choices.notify,
@@ -729,6 +831,7 @@ fn act(window: HWND, action: Action) {
                 };
                 *switch = !*switch;
                 match action {
+                    Action::Mode(mode) => choices.mode = mode,
                     Action::Theme(theme) => choices.theme = theme,
                     Action::StutterMs(ms) => choices.stutter_ms = ms,
                     Action::Keep(days) => choices.keep_days = days,
@@ -738,6 +841,9 @@ fn act(window: HWND, action: Action) {
                 app.net.set(choices.net);
                 app.stutter.set(choices.stutter, choices.stutter_ms);
                 *app.shared.lock().unwrap() = *choices;
+                if matches!(action, Action::Mode(_) | Action::ToggleAll) {
+                    app.view.mode_changed();
+                }
             });
         }
     }
@@ -745,6 +851,30 @@ fn act(window: HWND, action: Action) {
         slide(window, action);
     }
     present(window);
+}
+
+/// Says what will be in the file, saves it, and shows it in its folder.
+fn export_now(window: HWND) {
+    let text = w!(
+        "This saves one file on your desktop. WhyLag? sends nothing, you decide who gets it.\n\n\
+         In it: past freezes and their reports, games, names of programs, and your processor, \
+         memory, graphics card and Windows version.\n\nSave it?"
+    );
+    let style = MB_YESNO | MB_ICONQUESTION;
+    if unsafe { MessageBoxW(Some(window), text, w!("WhyLag?"), style) } != IDYES {
+        return;
+    }
+    match export::save() {
+        Ok(path) => {
+            use std::os::windows::process::CommandExt;
+            let select = format!("/select,\"{}\"", path.display());
+            let _ = std::process::Command::new("explorer.exe").raw_arg(select).spawn();
+        }
+        Err(e) => {
+            let text = HSTRING::from(format!("The file could not be saved.\n\n{e}"));
+            unsafe { MessageBoxW(Some(window), &text, w!("WhyLag?"), MB_ICONERROR) };
+        }
+    }
 }
 
 /// Ends waiting for a new shortcut and turns the current one back on.
@@ -925,7 +1055,7 @@ fn resized(window: HWND, kind: u32, size: POINT) {
                 });
                 seen(window);
             }
-            Page::Report | Page::Settings | Page::Welcome | Page::Install => {}
+            Page::Report | Page::Checkup | Page::Settings | Page::Welcome | Page::Install => {}
         }
         fit(window);
     }
@@ -1003,6 +1133,21 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             redraw(window);
         }
         WM_ALERT => alerted(window),
+        WM_PROGRAM if unsafe { IsWindowVisible(window) }.as_bool() => {
+            fit(window);
+            redraw(window);
+        }
+        WM_CHECKED => {
+            with_app(|app| {
+                if let Some(checkup) = app.checked.lock().unwrap().take() {
+                    app.view.checkup = Some(checkup);
+                }
+            });
+            if unsafe { IsWindowVisible(window) }.as_bool() {
+                fit(window);
+                redraw(window);
+            }
+        }
         WM_FROZE => froze(window, w.0 != 0, l.0 as u64),
         WM_TIMER if w.0 == NOTICE_TIMER => try_notice(window),
         WM_TRAY => match l.0 as u32 {

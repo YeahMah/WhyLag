@@ -2,6 +2,7 @@
 //! when it clearly stands out; otherwise the answer is "Not sure".
 
 use crate::{
+    events::{Event, Kind},
     heat::Heat,
     model::{Sample, Usage},
     names::part_of_windows,
@@ -38,6 +39,10 @@ pub enum Verdict {
     Froze(String),
     /// This game kept having short hitches, but nothing explains why.
     Stuttered(String),
+    /// Windows wrote down that this program crashed.
+    Crashed(String),
+    /// Nothing froze and everything looked normal.
+    Nothing,
     NotSure,
 }
 
@@ -51,11 +56,15 @@ pub enum Cause {
     Network,
     Heat,
     Stutter,
+    Driver,
+    Hardware,
+    Crash,
+    Shutdown,
     Unknown,
 }
 
 impl Cause {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 13] = [
         Self::Memory,
         Self::Cpu,
         Self::GraphicsMemory,
@@ -64,6 +73,10 @@ impl Cause {
         Self::Network,
         Self::Heat,
         Self::Stutter,
+        Self::Driver,
+        Self::Hardware,
+        Self::Crash,
+        Self::Shutdown,
         Self::Unknown,
     ];
 
@@ -74,14 +87,34 @@ impl Cause {
             Self::GraphicsMemory => "Graphics memory",
             Self::Graphics => "Graphics card",
             Self::Disk => "Disk",
-            Self::Network => "Internet",
+            Self::Network => "Connection",
             Self::Heat => "Heat",
             Self::Stutter => "Stutter, cause unknown",
+            Self::Driver => "Graphics driver",
+            Self::Hardware => "Hardware",
+            Self::Crash => "Crash",
+            Self::Shutdown => "Sudden shutdown",
             Self::Unknown => "Cause unknown",
         }
     }
 
+    /// The answer when no single program is behind it.
+    pub fn headline(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Memory => "Memory was full",
+            Self::Cpu => "The CPU was too busy",
+            Self::GraphicsMemory => "Graphics memory was full",
+            Self::Graphics => "The graphics card was fully used",
+            Self::Disk => "The disk was too slow",
+            Self::Shutdown => "The PC shut down suddenly",
+            _ => return None,
+        })
+    }
+
     pub fn from_text(text: &str) -> Option<Self> {
+        if text == "Internet" {
+            return Some(Self::Network); // from before 1.1
+        }
         Self::ALL.into_iter().find(|c| c.text() == text)
     }
 }
@@ -110,7 +143,19 @@ impl Report {
             Verdict::Froze(name) if self.closed => (Some("Froze, then closed"), name, None),
             Verdict::Froze(name) => (Some("Froze"), name, Some("Not sure why")),
             Verdict::Stuttered(name) => (Some("Stuttered"), name, Some("Not sure why")),
-            Verdict::NotSure => (None, "Not sure", None),
+            Verdict::Crashed(name) => (Some("Crashed"), name, None),
+            Verdict::Nothing => (None, "No freeze noticed", None),
+            Verdict::NotSure => match self.cause.headline() {
+                Some(headline) if self.cause == Cause::Shutdown => (None, headline, None),
+                Some(headline) => {
+                    (Some("What stood out"), headline, Some("No single program is behind it"))
+                }
+                // Nothing in particular froze, but there was a freeze.
+                None if self.lasted > 0.0 => {
+                    (Some("Froze"), "The whole PC", Some("Not sure why"))
+                }
+                None => (None, "Not sure", None),
+            },
         }
     }
 }
@@ -150,7 +195,40 @@ struct Finding {
     text: String,
 }
 
+/// Without what Windows wrote down.
 pub fn analyze(samples: &[Sample]) -> Report {
+    analyze_with(samples, &[])
+}
+
+/// About a PC that started again without having been shut down.
+pub fn sudden_shutdown(code: u32) -> Report {
+    let (detail, tip) = if code == 0 {
+        (
+            "The PC went off without shutting Windows down. That happens when the power fails, \
+             when the power button is held, or when the PC froze completely."
+                .to_string(),
+            "Nothing, if you turned it off yourself. If it keeps happening, check the power \
+             cable and whether the PC gets too hot.",
+        )
+    } else {
+        (
+            format!("Windows crashed with a blue screen, code 0x{code:X}."),
+            "Once is nothing to worry about. If it keeps happening, install Windows updates and \
+             the newest graphics driver, and search the web for the code.",
+        )
+    };
+    Report {
+        verdict: Verdict::NotSure,
+        cause: Cause::Shutdown,
+        details: vec![detail],
+        tip: Some(tip.into()),
+        closed: false,
+        lasted: 0.0,
+        frozen: None,
+    }
+}
+
+pub fn analyze_with(samples: &[Sample], events: &[Event]) -> Report {
     let covered: f64 = samples.iter().map(|s| s.dt).sum();
     let Some(last) = samples.last().filter(|_| covered >= MIN_HISTORY) else {
         return Report {
@@ -189,8 +267,29 @@ pub fn analyze(samples: &[Sample]) -> Report {
     let net = episode(samples, NET_EPISODE, net_bad);
     let heat = episode(samples, HEAT_EPISODE, |s| heat(s).is_some_and(|h| h.slowed));
 
+    let noted = |test: fn(&Kind) -> bool| {
+        /// Windows writes it down when it gave up waiting, or a little later.
+        const AFTER: f64 = 10.0;
+        events.iter().any(|e| {
+            test(&e.kind) && around.is_none_or(|(from, to)| (from..=to + AFTER).contains(&e.t))
+        })
+    };
+    let crash = events.iter().find_map(|e| match &e.kind {
+        // Only what was in use. Something in the background is not felt.
+        Kind::Crash { name, module } => samples
+            .iter()
+            .flat_map(|s| [&s.front, &s.hung, &s.closed])
+            .flatten()
+            .find(|used| used.eq_ignore_ascii_case(name))
+            .map(|used| (used.to_string(), module.as_str())),
+        _ => None,
+    });
+
     // Memory first: running out of it also makes the CPU and disk busy.
     let mut findings: Vec<Finding> = [
+        noted(|k| *k == Kind::DriverReset).then(driver_finding),
+        noted(|k| *k == Kind::DiskTrouble).then(disk_error_finding),
+        noted(|k| *k == Kind::Hardware).then(hardware_finding),
         memory.filter(relevant).map(|e| memory_finding(e, last.t)),
         cpu.filter(relevant).map(|e| cpu_finding(e, last.t)),
         vram.filter(relevant).map(|e| vram_finding(e, last.t)),
@@ -237,6 +336,14 @@ pub fn analyze(samples: &[Sample]) -> Report {
         ));
     }
 
+    if let Some((name, module)) = &crash {
+        let inside = match module.is_empty() || module.eq_ignore_ascii_case(name) {
+            true => String::new(),
+            false => format!(" in {module}"),
+        };
+        details.push(format!("Windows noted that {name} crashed{inside}."));
+    }
+
     let culprit = findings.first().and_then(|f| f.who.clone());
     details.extend(findings.iter().map(|f| f.text.clone()));
     if findings.is_empty() {
@@ -245,7 +352,7 @@ pub fn analyze(samples: &[Sample]) -> Report {
             normal.push("graphics card");
         }
         if samples.iter().any(|s| s.net.is_some()) {
-            normal.push("internet");
+            normal.push("ping");
         }
         details.push(format!("{} and disk all looked normal.", normal.join(", ")));
 
@@ -258,12 +365,32 @@ pub fn analyze(samples: &[Sample]) -> Report {
         }
     }
 
+    let nothing = frozen.is_none()
+        && stall.is_none()
+        && hitches.is_none()
+        && crash.is_none()
+        && findings.is_empty();
     let unexplained = match (&frozen, stall, &hitches) {
+        _ if crash.is_some() => Cause::Crash,
         (None, None, Some(_)) => Cause::Stutter,
         _ => Cause::Unknown,
     };
     let cause = findings.first().map_or(unexplained, |f| f.cause);
     let mut tip = findings.first().and_then(|f| f.tip.clone());
+    if nothing {
+        tip = Some(
+            "If it happened earlier, maximize the window and click that moment in a chart. \
+             Very short stutters are not always noticed."
+                .into(),
+        );
+    }
+    if let (None, Some((name, module))) = (&tip, &crash) {
+        tip = Some(if graphics_driver(module) {
+            "It crashed inside the graphics driver, so install the newest one.".into()
+        } else {
+            format!("Open {name} again. If it keeps crashing, update it or repair its files.")
+        });
+    }
     if let (None, Some(name)) = (&tip, &frozen) {
         // Another program in front says nothing about the one that froze.
         let works_again = last.hung.is_none() && last.front.as_ref() == Some(name);
@@ -283,7 +410,7 @@ pub fn analyze(samples: &[Sample]) -> Report {
         ));
     }
     // Waiting for a program that is gone, or closing it, makes no sense.
-    if let (true, Some(name)) = (closed, &frozen)
+    if let (true, Some(name)) = (closed && crash.is_none(), &frozen)
         && !part_of_windows(name)
         && culprit.as_ref().is_none_or(|(who, _)| **who == **name)
     {
@@ -300,8 +427,12 @@ pub fn analyze(samples: &[Sample]) -> Report {
     let frozen_name = frozen.as_ref().map(|name| name.to_string());
     let verdict = match (culprit, frozen, hitches) {
         (Some((name, confidence)), _, _) => Verdict::Culprit(name, confidence),
+        (None, _, _) if crash.is_some() => {
+            Verdict::Crashed(crash.map(|c| c.0).unwrap_or_default())
+        }
         (None, Some(name), _) => Verdict::Froze(name.to_string()),
         (None, None, Some(h)) if stall.is_none() => Verdict::Stuttered(h.name),
+        _ if nothing => Verdict::Nothing,
         _ => Verdict::NotSure,
     };
     Report {
@@ -370,11 +501,11 @@ pub fn ram_full(s: &Sample) -> bool {
     s.mem_total > 0 && (s.mem_avail as f64) < limit
 }
 
-fn commit_full(s: &Sample) -> bool {
+pub fn commit_full(s: &Sample) -> bool {
     s.commit_limit > 0 && s.commit_total as f64 >= COMMIT_FULL * s.commit_limit as f64
 }
 
-fn disk_slow(s: &Sample) -> bool {
+pub fn disk_slow(s: &Sample) -> bool {
     // A fast SSD can be 100% busy and still answer at once. Only slow counts.
     s.disk
         .as_ref()
@@ -402,6 +533,49 @@ fn tip_for(name: &str, tip: impl FnOnce() -> String) -> String {
         }
         _ => tip(),
     }
+}
+
+fn driver_finding() -> Finding {
+    Finding {
+        cause: Cause::Driver,
+        tip: Some(
+            "Install the newest graphics driver. If you overclocked the card, undo that.".into(),
+        ),
+        who: Some(("Graphics driver".into(), Confidence::High)),
+        text: "Windows noted that the graphics driver stopped answering and was restarted.".into(),
+    }
+}
+
+fn disk_error_finding() -> Finding {
+    Finding {
+        cause: Cause::Disk,
+        tip: Some(
+            "Back up your files. Then check the cable, or try without USB drives.".into(),
+        ),
+        who: Some(("Disk errors".into(), Confidence::Medium)),
+        text: "Windows noted errors while reading or writing a disk.".into(),
+    }
+}
+
+fn hardware_finding() -> Finding {
+    Finding {
+        cause: Cause::Hardware,
+        tip: Some(
+            "If you overclocked the processor or memory, undo that. If it keeps happening, have \
+             the PC checked."
+                .into(),
+        ),
+        who: Some(("Hardware error".into(), Confidence::Medium)),
+        text: "Windows noted an error in the processor, the memory or a part next to them.".into(),
+    }
+}
+
+/// Files of the NVIDIA, AMD and Intel drivers that games load.
+fn graphics_driver(module: &str) -> bool {
+    let module = module.to_lowercase();
+    ["nvwgf2", "nvoglv", "nvd3d", "nvlddmkm", "amdxx", "atidxx", "atio6", "amdvlk", "igd", "igc"]
+        .iter()
+        .any(|start| module.starts_with(start))
 }
 
 fn cpu_finding(e: &[Sample], now: f64) -> Finding {
@@ -590,7 +764,7 @@ fn net_finding(e: &[Sample], now: f64) -> Finding {
         let peak = e.iter().filter_map(|s| s.net?.ms).fold(0.0, f64::max);
         (
             "Internet connection",
-            format!("The internet was slow{}, up to {peak:.0} ms.", ago(e, now)),
+            format!("The ping was high{}, up to {peak:.0} ms.", ago(e, now)),
             "Pause downloads and uploads, or use a cable instead of Wi-Fi.",
         )
     } else if count(false) > count(true) {
@@ -719,8 +893,8 @@ fn average(e: &[Sample], list: impl Fn(&Sample) -> &Vec<Usage>, name: &str) -> f
 }
 
 /// The biggest user over the stretch, its average, and the runner-up's average.
-fn leader(e: &[Sample], list: impl Fn(&Sample) -> &Vec<Usage>) -> Option<(String, f64, f64)> {
-    let mut names: Vec<&str> = e.iter().flat_map(|s| list(s)).map(|u| &*u.name).collect();
+pub(crate) fn leader(e: &[Sample], list: impl Fn(&Sample) -> &Vec<Usage>) -> Option<(String, f64, f64)> {
+    let mut names: Vec<&str> = e.iter().flat_map(&list).map(|u| &*u.name).collect();
     names.sort_unstable();
     names.dedup();
     let mut all: Vec<(&str, f64)> = names
@@ -817,9 +991,10 @@ mod tests {
     }
 
     #[test]
-    fn quiet_minute_is_not_sure() {
+    fn a_quiet_minute_had_no_freeze() {
         let r = analyze(&minute(|_, _| {}));
-        assert_eq!(r.verdict, Verdict::NotSure);
+        assert_eq!(r.verdict, Verdict::Nothing);
+        assert!(r.tip.unwrap().contains("earlier"));
         assert_eq!(r.details, ["CPU, memory and disk all looked normal."]);
     }
 
@@ -848,7 +1023,7 @@ mod tests {
         assert_eq!(r.verdict, culprit("hog.exe", Confidence::Medium));
         // A short burst is normal.
         let r = analyze(&minute(|i, s| hog(i, s, 55, 57)));
-        assert_eq!(r.verdict, Verdict::NotSure);
+        assert_eq!(r.verdict, Verdict::Nothing);
     }
 
     #[test]
@@ -973,7 +1148,7 @@ mod tests {
         assert!(r.details[0].contains("stuttered 6 times in the last minute, for up to 180 ms"));
         // Two hitches are normal.
         let r = analyze(&minute(|i, s| hitchy(s, "game.exe", (i % 30 == 0) as u32)));
-        assert_eq!(r.verdict, Verdict::NotSure);
+        assert_eq!(r.verdict, Verdict::Nothing);
     }
 
     #[test]
@@ -1008,7 +1183,7 @@ mod tests {
         let r = run(true);
         assert_eq!(r.verdict, culprit("Graphics card heat", Confidence::Medium));
         assert!(r.cause == Cause::Heat && r.details[0].contains("84 °C"));
-        assert_eq!(run(false).verdict, Verdict::NotSure);
+        assert_eq!(run(false).verdict, Verdict::Nothing);
     }
 
     #[test]
@@ -1148,7 +1323,7 @@ mod tests {
             full(12.0 * GB).verdict,
             culprit("game.exe", Confidence::Medium)
         );
-        assert_eq!(full(0.0).verdict, Verdict::NotSure); // size unknown
+        assert_eq!(full(0.0).verdict, Verdict::Nothing); // size unknown
     }
 
     #[test]
@@ -1188,7 +1363,7 @@ mod tests {
         });
         assert_eq!(
             r.details,
-            ["CPU, memory, internet and disk all looked normal."]
+            ["CPU, memory, ping and disk all looked normal."]
         );
     }
 
@@ -1212,5 +1387,55 @@ mod tests {
         }));
         assert_eq!(r.verdict, Verdict::NotSure);
         assert!(r.details[0].contains("stalled for about 7 seconds"));
+    }
+
+    fn noted(t: f64, kind: Kind) -> [Event; 1] {
+        [Event { t, kind }]
+    }
+
+    #[test]
+    fn what_windows_noted_explains_a_freeze() {
+        let frozen = minute(|i, s| {
+            if (30..38).contains(&i) {
+                s.hung = Some("game.exe".into());
+            }
+        });
+        let r = analyze_with(&frozen, &noted(1036.0, Kind::DriverReset));
+        assert_eq!(r.verdict, culprit("Graphics driver", Confidence::High));
+        assert_eq!(r.cause, Cause::Driver);
+        // Long before the freeze it has nothing to do with it.
+        let r = analyze_with(&frozen, &noted(1005.0, Kind::DriverReset));
+        assert_eq!(r.verdict, Verdict::Froze("game.exe".into()));
+        let r = analyze_with(&frozen, &noted(1040.0, Kind::DiskTrouble));
+        assert_eq!((r.verdict, r.cause), (culprit("Disk errors", Confidence::Medium), Cause::Disk));
+    }
+
+    #[test]
+    fn a_crash_counts_only_for_the_program_in_use() {
+        let quiet = minute(|_, s| s.front = Some("game.exe".into()));
+        let run = |name: &str, module: &str| {
+            let (name, module) = (name.into(), module.into());
+            analyze_with(&quiet, &noted(1050.0, Kind::Crash { name, module }))
+        };
+        let r = run("Game.exe", "nvwgf2umx.dll");
+        assert_eq!((r.verdict, r.cause), (Verdict::Crashed("game.exe".into()), Cause::Crash));
+        assert!(r.tip.unwrap().contains("graphics driver"));
+        assert!(run("game.exe", "game.exe").tip.unwrap().starts_with("Open game.exe again"));
+        assert_eq!(run("other.exe", "").verdict, Verdict::Nothing);
+    }
+
+    #[test]
+    fn says_what_stood_out_when_no_program_is_to_blame() {
+        let r = analyze(&minute(|i, s| {
+            if i > 50 {
+                s.cpu = 98.0;
+            }
+        }));
+        assert_eq!(r.title().1, "The CPU was too busy");
+        let r = analyze(&minute(|i, s| s.dt = if i == 57 { 7.0 } else { 1.0 }));
+        assert_eq!(r.title(), (Some("Froze"), "The whole PC", Some("Not sure why")));
+        assert!(sudden_shutdown(0x116).details[0].contains("0x116"));
+        assert_eq!(sudden_shutdown(0).title().1, "The PC shut down suddenly");
+        assert_eq!(Cause::from_text("Internet"), Some(Cause::Network));
     }
 }

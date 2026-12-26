@@ -16,6 +16,7 @@ const WINDOWS: &[(&str, &str)] = &[
     ("msmpeng.exe", "Windows Defender"),
     ("registry", "Windows registry"),
     ("searchindexer.exe", "Windows Search"),
+    ("secure system", "Windows protected memory"),
     ("services.exe", "Windows services (services.exe)"),
     ("tiworker.exe", "Windows Update installer"),
     ("trustedinstaller.exe", "Windows Update installer"),

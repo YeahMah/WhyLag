@@ -3,6 +3,8 @@
 
 use crate::{
     analyze::{STALL, browser, ram_full},
+    apps,
+    days::Tracker,
     disk::Disks,
     games::{GameWatch, Session},
     gpu::Gpu,
@@ -277,7 +279,7 @@ impl Sampler {
                                 None => (format!("Windows service (PID {pid})").into(), 3),
                             },
                         };
-
+                        apps::saw(pid, &name);
                         self.seen.insert(
                             pid,
                             Seen {
@@ -611,9 +613,11 @@ pub fn start(
             let mut watch = FreezeWatch::default();
             let mut stutters = StutterWatch::default();
             let (mut memory, mut heat) = (Warning::default(), Warning::default());
+            let mut days = Tracker::start(log::now());
             loop {
                 std::thread::sleep(INTERVAL);
                 let sample = sampler.sample();
+                days.step(&sample, log::now());
                 let running = |name: &str| sampler.running(name);
                 let over = games.lock().unwrap().step(&sample, running, log::now());
                 if let Some(session) = over {

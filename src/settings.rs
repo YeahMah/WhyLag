@@ -41,6 +41,13 @@ pub struct Settings {
     pub keep_days: u32,
     /// The welcome page was shown.
     pub welcomed: bool,
+    /// What the PC is for: 0 is a bit of everything, 1 is games, 2 is work.
+    /// It only changes what is shown.
+    pub mode: u32,
+    /// Shows the parts about games, even for work.
+    pub show_all: bool,
+    /// When sudden shutdowns were last looked for, in seconds since 1970.
+    pub checked: u32,
     /// CTRL, ALT and SHIFT added together.
     pub mods: u32,
     /// Windows key code.
@@ -64,6 +71,9 @@ impl Default for Settings {
             sum_up: false,
             keep_days: 0,
             welcomed: false,
+            mode: 0,
+            show_all: false,
+            checked: 0,
             mods: CTRL | ALT,
             key: b'W' as u32,
         }
@@ -102,6 +112,9 @@ impl Settings {
             ("sum_up", self.sum_up as u32),
             ("keep_days", self.keep_days),
             ("welcomed", self.welcomed as u32),
+            ("mode", self.mode),
+            ("show_all", self.show_all as u32),
+            ("checked", self.checked),
             ("shortcut_mods", self.mods),
             ("shortcut_key", self.key),
         ];
@@ -129,6 +142,9 @@ impl Settings {
                 "sum_up" => s.sum_up = value != 0,
                 "keep_days" => s.keep_days = value,
                 "welcomed" => s.welcomed = value != 0,
+                "mode" => s.mode = value.min(2),
+                "show_all" => s.show_all = value != 0,
+                "checked" => s.checked = value,
                 "shortcut_mods" => s.mods = value,
                 "shortcut_key" => s.key = value,
                 _ => {}
@@ -138,6 +154,11 @@ impl Settings {
             (s.mods, s.key) = (Self::default().mods, Self::default().key);
         }
         s
+    }
+
+    /// Whether the parts about games stay out of sight.
+    pub fn hides_games(&self) -> bool {
+        self.mode == 2 && !self.show_all
     }
 
     pub fn shortcut(&self) -> String {
@@ -244,6 +265,9 @@ mod tests {
             sum_up: true,
             keep_days: 30,
             welcomed: true,
+            mode: 2,
+            show_all: true,
+            checked: 1_800_000_000,
             mods: CTRL | SHIFT,
             key: 0x79,
         };

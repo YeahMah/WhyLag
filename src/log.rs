@@ -2,6 +2,7 @@
 
 use crate::{
     analyze::{Cause, Report, Verdict},
+    apps, days, feedback, games,
     model::Sample,
     saved,
 };
@@ -28,10 +29,11 @@ pub struct Entry {
 impl Entry {
     pub fn new(report: &Report, auto: bool) -> Self {
         let name = match &report.verdict {
-            Verdict::Culprit(name, _) | Verdict::Froze(name) | Verdict::Stuttered(name) => {
-                name.clone()
-            }
-            Verdict::NotSure => String::new(),
+            Verdict::Culprit(name, _)
+            | Verdict::Froze(name)
+            | Verdict::Stuttered(name)
+            | Verdict::Crashed(name) => name.clone(),
+            Verdict::Nothing | Verdict::NotSure => String::new(),
         };
         Self {
             time: now(),
@@ -41,7 +43,18 @@ impl Entry {
         }
     }
 
-    fn line(&self) -> String {
+    /// What to call it in a list.
+    pub fn title(&self) -> String {
+        match self.cause.headline() {
+            _ if !self.name.is_empty() => apps::show(&self.name),
+            Some(headline) => headline.into(),
+            // Without a program it only notices when everything stood still.
+            None if self.auto => "The whole PC".into(),
+            None => "Not sure".into(),
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
         let name = self.name.replace(['\t', '\r', '\n'], " ");
         let how = if self.auto { "auto" } else { "asked" };
         format!("{}\t{how}\t{}\t{name}\n", self.time, self.cause.text())
@@ -99,9 +112,16 @@ pub fn add(entry: Entry, report: &Report, samples: &[Sample]) -> Option<u64> {
         return None;
     }
     saved::save(time, report, samples);
-    if entries.len() >= KEEP {
-        entries.drain(..entries.len() - KEEP / 2);
+    let named = [Some(&entry.name), report.frozen.as_ref()];
+    let text: Vec<&str> = named.into_iter().flatten().chain(&report.details).map(|s| s.as_str()).collect();
+    apps::remember(&text.join("\n"));
+    let late = entries.last().is_some_and(|last| last.time > time);
+    if late || entries.len() >= KEEP {
+        if entries.len() >= KEEP {
+            entries.drain(..entries.len() - KEEP / 2);
+        }
         entries.push(entry);
+        entries.sort_by_key(|e| e.time);
         let _ = fs::write(file, entries.iter().map(Entry::line).collect::<String>());
     } else if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(file) {
         let _ = f.write_all(entry.line().as_bytes());
@@ -121,6 +141,11 @@ pub fn prune(before: u64) {
         let _ = fs::write(file, entries.iter().map(Entry::line).collect::<String>());
     }
     saved::prune(before);
+    feedback::prune(before);
+    let games = games::read();
+    apps::prune(|name| {
+        entries.iter().any(|e| e.name == name) || games.iter().any(|g| g.name == name)
+    });
 }
 
 /// One program in the list of past freezes.
@@ -161,11 +186,14 @@ pub fn clear() {
         let _ = fs::remove_file(file);
     }
     saved::clear();
+    feedback::clear();
+    days::clear();
+    apps::clear();
 }
 
 fn repeats(entries: &[Entry], new: &Entry) -> bool {
     entries.last().is_some_and(|last| {
-        new.time.saturating_sub(last.time) < SAME_FREEZE && (new.auto || last.name == new.name)
+        new.time.abs_diff(last.time) < SAME_FREEZE && (new.auto || last.name == new.name)
     })
 }
 

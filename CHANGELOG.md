@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.3.1
+
+- One very long entry no longer hides the other programs that start with Windows.
+- Remembered programs get their new name after an update.
+- "But something did freeze" says it is in History only when it is.
+
+## 1.3
+
+For everyone, not only for people who play games.
+
+- New page "Checkup": why the PC is slow right now, how it is doing (room on the drives, restarts,
+  waiting updates, battery saver) and which programs start with Windows. It only looks.
+- Says honestly whether more memory, an SSD or no upgrade at all would help, after a week of use.
+- "Used for" in Settings: Gaming, Balanced or Work. Work hides the parts about games, and one click
+  brings them back. Gaming puts the graphics card first and shows your last game.
+- "Was this right?" under each report, and "But something did freeze" when nothing was noticed. The
+  answers stay on this PC until you export them.
+
+## 1.2
+
+- Settings, Data: "Export for testing" saves past freezes, their reports, games and a few facts about
+  the PC in one file on the desktop, to send to whoever improves WhyLag?. Nothing is sent by itself.
+- Reports also keep which programs used the most, so that wrong answers can be understood later.
+
+## 1.1
+
+- Says "No freeze noticed" when nothing froze, and no longer adds that to History.
+- Reads what Windows itself noted: a graphics driver that restarted, disk errors, hardware errors and
+  crashes of the program you were using.
+- Notices when the PC went off without shutting down, or with a blue screen, and adds it to History.
+- Says what stood out, such as "The CPU was too busy", when no single program is to blame.
+- Programs have their real names and icons, such as Google Chrome instead of chrome.exe.
+- "Internet" is now called "Ping", because it shows how fast a server answers, not the download speed.
+- Games say how they went compared to the earlier times you played them.
+- The maximized window shows the freezes of the last 7 days next to the live readings.
+
 ## 1.0
 
 The first full version.

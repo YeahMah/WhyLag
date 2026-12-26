@@ -6,6 +6,9 @@ happened and which program most likely caused it.
 - Watches CPU, memory, graphics card (with its temperature on NVIDIA cards) and disk, and keeps the last ten minutes in memory.
 - Maximize the window to go back in time: see what each program used at any second of the last
   ten minutes, and get a report about that moment.
+- A checkup says in plain words why the PC is slow, whether it needs a look (room on the drives,
+  restarts, updates, startup programs) and whether an upgrade would help.
+- Made for games, work or a bit of both: choose it in Settings, and it shows what matters to you.
 - Suggests one thing to try, and remembers which programs keep causing trouble.
 - Keeps the full report of past freezes. Open one from History, or copy it to send to someone.
 - Can notice freezes by itself. A dot on the icon and a small notice tell you once you left the game.
@@ -16,11 +19,18 @@ happened and which program most likely caused it.
   It does not see every stutter, see [Limits](#limits).
 - Names a program only when it clearly stands out. Otherwise it says "Not sure".
 - Only watches. It never closes or changes other programs.
-- No driver, no administrator rights, and it never opens other programs or games.
+- Reads what Windows itself noted, such as a graphics driver that restarted, disk errors, a crash
+  or a sudden shutdown.
+- No driver, no administrator rights, and it never opens running programs or games. It reads their
+  names and icons from their files on the disk, like Windows Explorer does.
 - Your data stays on your PC, in `%LOCALAPPDATA%\WhyLag`: past freezes, their
-  reports, games and settings.
-- An optional internet check, off until you turn it on in Settings, pings your router and
+  reports, games, settings, your answers, a few numbers per day, and the names and places of the
+  programs in them.
+- "Export for testing" in Settings saves one file on your desktop that you can send to someone.
+  It has the freezes, reports, games, names of programs and the parts of your PC, but no folders.
+- An optional ping check, off until you turn it on in Settings, pings your router and
   1.1.1.1 every two seconds to tell a frozen game from a lost connection. Nothing else is sent.
+  It is not a speed test: the ping says how fast a server answers, not how fast you download.
 
 ## Limits
 
@@ -60,9 +70,13 @@ Raise the version in `Cargo.toml` for every update. Each build keeps its own num
 | File | What it does |
 |---|---|
 | `src/sampler.rs`, `disk.rs`, `gpu.rs`, `heat.rs`, `stutter.rs`, `net.rs` | Take the readings |
-| `src/names.rs` | Turns process names into names people know |
+| `src/names.rs`, `apps.rs` | Turn process names into names people know, and find their icons |
+| `src/events.rs` | Reads what Windows noted about a freeze |
 | `src/analyze.rs` | Decides what caused the freeze, with tests |
 | `src/log.rs`, `saved.rs`, `games.rs`, `settings.rs` | Past freezes, their reports, games, choices, starting with Windows |
+| `src/slow.rs`, `health.rs`, `days.rs` | The checkup: why it is slow, how the PC is doing, and numbers per day |
+| `src/feedback.rs` | What the user said about the answers |
+| `src/export.rs` | One file with everything needed to improve the answers |
 | `src/install.rs` | Installing, updating and removing |
 | `src/example.rs` | The made-up report for new users |
 | `src/main.rs`, `src/view.rs` | Shortcut, tray icon and window |

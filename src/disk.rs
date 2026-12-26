@@ -14,8 +14,10 @@ use windows::{
         System::{
             IO::DeviceIoControl,
             Ioctl::{
-                DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-                STORAGE_DEVICE_NUMBER,
+                DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
+                PropertyStandardQuery, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+                StorageDeviceSeekPenaltyProperty,
             },
         },
     },
@@ -76,6 +78,33 @@ impl Device {
         .ok()?;
         Some(out)
     }
+}
+
+/// Whether a drive is a hard disk with spinning parts, if the drive says so.
+pub fn on_hard_disk(letter: char) -> Option<bool> {
+    let device = Device::open(&format!(r"\\.\{letter}:"))?;
+    let question = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut out = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut returned = 0;
+    // SAFETY: both are the plain C structs that this code works with.
+    unsafe {
+        DeviceIoControl(
+            device.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&question as *const _ as *const c_void),
+            size_of_val(&question) as u32,
+            Some(&mut out as *mut _ as *mut c_void),
+            size_of_val(&out) as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    Some(out.IncursSeekPenalty)
 }
 
 impl Drop for Device {

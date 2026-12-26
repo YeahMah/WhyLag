@@ -3,14 +3,17 @@
 use std::time::{Duration, Instant};
 use whylag::{
     analyze::{Cause, Report, Verdict, analyze, frozen_times},
-    example,
+    apps, example,
+    feedback::{self, Answer},
     games::{self, Session},
+    health::{Checkup, Kind, Place, State},
     install::version,
     log::{self, Entry},
     model::{Program, Sample, Usage},
     sampler::{HISTORY_SECS, LISTED, REPORT_SECS, last_minute},
     saved,
     settings::Settings,
+    slow::{self, Finding},
 };
 use windows::{
     Win32::{
@@ -34,6 +37,7 @@ pub enum Page {
     Live,
     Report,
     History,
+    Checkup,
     Settings,
     Welcome,
     /// Asks whether to install the file that was opened.
@@ -45,7 +49,19 @@ pub enum Page {
 pub enum Action {
     Live,
     History,
+    Checkup,
     Settings,
+    /// Why it is slow, health or startup programs in the checkup.
+    Look(u8),
+    /// Opens a page of Windows Settings.
+    GoTo(Place),
+    /// What the user thinks of the open report.
+    Answer(Answer),
+    /// Shows the last games.
+    Games,
+    /// What the PC is for.
+    Mode(u32),
+    ToggleAll,
     ToggleStartup,
     ToggleNet,
     ToggleAuto,
@@ -63,6 +79,8 @@ pub enum Action {
     Keep(u32),
     /// Opens the folder with the files.
     Folder,
+    /// Saves one file to send to whoever improves WhyLag.
+    Export,
     /// A group of settings.
     Group(u8),
     /// Freezes, programs or games in History.
@@ -144,11 +162,15 @@ impl Part {
         Some(match cause {
             Cause::Cpu => Self::Cpu,
             Cause::Memory => Self::Memory,
-            Cause::Graphics | Cause::GraphicsMemory => Self::Graphics,
+            Cause::Graphics | Cause::GraphicsMemory | Cause::Driver => Self::Graphics,
             Cause::Heat => Self::Heat,
             Cause::Disk => Self::Disk,
             Cause::Network => Self::Internet,
-            Cause::Stutter | Cause::Unknown => return None,
+            Cause::Stutter
+            | Cause::Hardware
+            | Cause::Crash
+            | Cause::Shutdown
+            | Cause::Unknown => return None,
         })
     }
 }
@@ -237,18 +259,29 @@ mod icon {
     pub const CLOCK: &str = "\u{E81C}";
     pub const FOLDER: &str = "\u{E8B7}";
     pub const DELETE: &str = "\u{E74D}";
+    pub const EXPORT: &str = "\u{E74E}";
     pub const POWER: &str = "\u{E7E8}";
     pub const GLOBE: &str = "\u{E774}";
     pub const PAUSE: &str = "\u{E769}";
     pub const STOPWATCH: &str = "\u{E916}";
     pub const BELL: &str = "\u{EA8F}";
     pub const KEYBOARD: &str = "\u{E765}";
+    pub const UPDATE: &str = "\u{E895}";
+    pub const BATTERY: &str = "\u{E83F}";
+    pub const HEALTH: &str = "\u{E9D9}";
+    pub const UPGRADE: &str = "\u{E74A}";
+    pub const USER: &str = "\u{E77B}";
+    pub const UNKNOWN: &str = "\u{E9CE}";
+    pub const GEAR: &str = "\u{E713}";
+    pub const PROGRAM: &str = "\u{ECAA}";
 }
 /// Readings at or above this are drawn in the warning color, see `Row::hot`.
 const HOT: f64 = 90.0;
 
 /// The groups of settings.
 const GROUPS: [&str; 4] = ["General", "Watching", "Notices", "Data"];
+/// The parts of the checkup.
+const LOOKS: [&str; 3] = ["Why slow?", "Health", "Startup"];
 
 /// How many past freezes fit in the window.
 const SHOWN: usize = 6;
@@ -293,6 +326,14 @@ pub struct View {
     /// Only the freezes of this program.
     filter: Option<String>,
     games: Vec<Session>,
+    /// What the user said about reports.
+    answers: Vec<(u64, Answer)>,
+    /// The open part of the checkup.
+    look: u8,
+    /// Why the PC is slow. None: too early to say.
+    slow: Option<Vec<Finding>>,
+    /// None while it is still looking.
+    pub checkup: Option<Checkup>,
     /// The report is the made-up one.
     example: bool,
     /// The switch that is sliding, and since when.
@@ -303,6 +344,7 @@ pub struct View {
 
 impl View {
     pub fn new(settings: Settings, shortcut_ok: bool) -> Self {
+        let sort = first_sort(&settings);
         Self {
             page: Page::Live,
             samples: Vec::new(),
@@ -325,12 +367,16 @@ impl View {
             full: None,
             wide: false,
             minutes: 5,
-            sort: Part::Cpu,
+            sort,
             group: 0,
             list: 0,
             from: 0,
             filter: None,
             games: Vec::new(),
+            answers: Vec::new(),
+            look: 0,
+            slow: None,
+            checkup: None,
             example: false,
             sliding: None,
             replaces: None,
@@ -341,6 +387,26 @@ impl View {
         self.entries = log::read();
         self.saved = saved::list();
         self.games = games::read();
+        self.answers = feedback::read();
+    }
+
+    /// Finds out why the PC is slow, from all readings.
+    pub fn set_slow(&mut self, samples: &[Sample]) {
+        self.slow = slow::look(samples);
+    }
+
+    pub fn set_look(&mut self, look: u8) {
+        self.look = look;
+    }
+
+    /// The user chose what the PC is for.
+    pub fn mode_changed(&mut self) {
+        self.sort = first_sort(&self.settings);
+    }
+
+    /// The open report with its readings and time.
+    pub fn open_report(&self) -> Option<(&Report, &[Sample], u64)> {
+        Some((self.report.as_ref()?, &self.samples, self.time))
     }
 
     /// Called when the window was maximized (with its size) or restored.
@@ -420,13 +486,10 @@ impl View {
         self.example = false;
         self.time = time;
         self.copied = false;
-        self.repeats = match &report.verdict {
-            Verdict::Culprit(name, _) | Verdict::Froze(name) | Verdict::Stuttered(name) => {
-                let count = log::count(entries, name, log::now());
-                (count > 1).then(|| format!("{count} times in the last 7 days."))
-            }
-            Verdict::NotSure => None,
-        };
+        self.repeats = named(&report).and_then(|name| {
+            let count = log::count(entries, name, log::now());
+            (count > 1).then(|| format!("{count} times in the last 7 days."))
+        });
         self.report = Some(report);
         self.samples = samples;
         self.page = Page::Report;
@@ -459,12 +522,16 @@ impl View {
             version(),
             moment(self.time)
         )];
-        lines.push(label.map_or(headline.into(), |l| format!("{l}: {headline}")));
+        let headline = apps::show(headline);
+        lines.push(label.map_or(headline.clone(), |l| format!("{l}: {headline}")));
         lines.extend(note.map(String::from));
         lines.push(String::new());
-        lines.extend(report.details.iter().cloned());
+        lines.extend(report.details.iter().map(|line| tidy(report, line)));
         if let Some(tip) = &report.tip {
-            lines.extend([String::new(), "What you can do:".into(), tip.clone()]);
+            lines.extend([String::new(), "What you can do:".into(), tidy(report, tip)]);
+        }
+        if self.samples.is_empty() {
+            return Some(lines.join("\r\n"));
         }
         lines.extend([String::new(), "Highest in the last minute:".into()]);
         for row in self.rows() {
@@ -496,10 +563,16 @@ impl View {
         }
         rows.push(Row::percent("Disk", Sample::disk_percent));
         let live = matches!(self.page, Page::Live);
+        let graphics = |row: &Row| matches!(row.part, Part::Graphics | Part::Heat);
+        if live && self.settings.hides_games() {
+            rows.retain(|row| !graphics(row));
+        } else if live && self.settings.mode == 1 {
+            rows.sort_by_key(|row| !graphics(row));
+        }
         // The large window also shows the time before the check was turned on.
         if (live && self.settings.net) || (!live && has(|s| s.net.is_some())) {
             rows.push(Row {
-                name: "Internet",
+                name: "Ping",
                 part: Part::Internet,
                 value: net_level,
                 show: net_text,
@@ -511,6 +584,7 @@ impl View {
     /// Whether a switch is on. None for everything that is not a switch.
     pub fn is_on(&self, action: Action) -> Option<bool> {
         Some(match action {
+            Action::ToggleAll => self.settings.show_all,
             Action::ToggleStartup => self.startup,
             Action::ToggleNet => self.settings.net,
             Action::ToggleAuto => self.settings.auto,
@@ -670,7 +744,7 @@ impl View {
             }
             p.column((width - p.wide) / 2, p.wide);
             if alone {
-                p.y = ((height - p.px(430)) / 3).max(0);
+                p.y = ((height - p.px(500)) / 3).max(0);
             }
         }
         if self.page == Page::Welcome {
@@ -688,6 +762,7 @@ impl View {
             Page::Live => self.live(p),
             Page::Report => self.report(p, None),
             Page::History => self.history(p, None),
+            Page::Checkup => self.checkup(p),
             Page::Settings => self.settings(p),
             Page::Welcome | Page::Install => {}
         }
@@ -706,12 +781,23 @@ impl View {
         self.tabs(p);
         p.space(20);
         let top = p.y;
-        if self.page == Page::Settings {
+        if matches!(self.page, Page::Settings | Page::Checkup) {
+            let settings = self.page == Page::Settings;
             // All groups next to each other, if there is room.
             let one = ((across + overlap * 2) / 3).min(p.px(500));
             if one < p.px(430) || height < p.px(720) {
                 p.column((width - p.wide) / 2, p.wide);
-                return self.settings(p);
+                return if settings { self.settings(p) } else { self.checkup(p) };
+            }
+            if !settings {
+                for look in 0..3 {
+                    p.y = top;
+                    p.column(left + (one - overlap) * look as i32, one);
+                    p.text(LOOKS[look as usize], 20, true, p.theme.text);
+                    p.space(12);
+                    self.part_of_checkup(p, look);
+                }
+                return;
             }
             for (i, groups) in [&[0][..], &[1, 3], &[2]].into_iter().enumerate() {
                 p.y = top;
@@ -784,6 +870,8 @@ impl View {
                 p.option(icon, name, about, 0, |_, _| {});
             }
         });
+        p.space(12);
+        p.card(|p| self.mode(p));
         p.space(18);
         let y = p.y;
         p.button("Start", Action::Live, self.state(Action::Live));
@@ -836,6 +924,12 @@ impl View {
 
     /// How much time the charts show.
     fn periods(&self, p: &mut Pen) {
+        if self.settings.hides_games() {
+            let (top, action) = (p.y, Action::ToggleAll);
+            p.y += p.px(2);
+            p.button_at(p.at(EDGE), "Show graphics", action, self.state(action));
+            p.y = top;
+        }
         let right = p.end(EDGE);
         let r = RECT {
             left: right - p.px(240),
@@ -894,9 +988,12 @@ impl View {
             (Part::Graphics, "Graphics"),
             (Part::Disk, "Disk"),
         ];
+        if self.settings.hides_games() {
+            columns.retain(|c| c.0 != Part::Graphics);
+        }
         let width = p.px(74);
         // On a small screen, names matter more than the last column.
-        if right - left - width * 4 < p.px(130) {
+        if right - left - width * (columns.len() as i32) < p.px(130) {
             columns.pop();
         }
         let names = right - width * columns.len() as i32;
@@ -933,7 +1030,16 @@ impl View {
                 right: names,
                 bottom: top + line,
             };
-            p.label(&program.name, r, 13, false, p.theme.text, DT_LEFT);
+            let size = p.px(18);
+            let icon = RECT {
+                left,
+                top: top + (line - size) / 2 + p.px(1),
+                right: left + size,
+                bottom: top + (line - size) / 2 + p.px(1) + size,
+            };
+            p.program_icon(&program.name, None, icon);
+            let r = RECT { left: icon.right + p.px(9), ..r };
+            p.label(&apps::show(&program.name), r, 13, false, p.theme.text, DT_LEFT);
             for (i, &(part, _)) in columns.iter().enumerate() {
                 let sorted = self.sort == part;
                 let color = if sorted { p.theme.text } else { p.theme.soft };
@@ -944,10 +1050,14 @@ impl View {
         p.y = card.bottom;
     }
 
-    /// The last freezes, if there is room for them.
+    /// The last freezes, if there is room for them, and the week below.
     fn recent(&self, p: &mut Pen, bottom: i32) {
         p.space(12);
         let (top, line) = (p.y, p.px(48));
+        let week = p.px(12 + 40 + 118);
+        let show_week = !self.entries.is_empty() && bottom - top >= week + p.px(48) + line * 3;
+        let end = bottom;
+        let bottom = if show_week { bottom - week } else { bottom };
         let fit = (bottom - top - p.px(48)) / line;
         if fit < 1 {
             return;
@@ -977,10 +1087,14 @@ impl View {
         let entries: Vec<&Entry> = self.entries.iter().rev().take(shown).collect();
         self.rows_of(p, &entries);
         p.column(left, wide);
+        if show_week && end - card.bottom >= week {
+            p.y = card.bottom + p.px(12);
+            self.week(p, Some("Freezes in the last 7 days"));
+        }
     }
 
     /// Freezes per day in the last week.
-    fn week(&self, p: &mut Pen) {
+    fn week(&self, p: &mut Pen, title: Option<&str>) {
         const DAY: u64 = 24 * 3600;
         let date = |unix: u64| {
             let t = local(unix).1;
@@ -996,13 +1110,23 @@ impl View {
             })
             .collect();
         let most = days.iter().map(|d| d.0).max().unwrap_or(0).max(1) as i32;
+        let head = if title.is_some() { p.px(40) } else { 0 };
         let r = RECT {
             left: p.at(EDGE),
             top: p.y,
             right: p.end(EDGE),
-            bottom: p.y + p.px(118),
+            bottom: p.y + p.px(118) + head,
         };
         p.round(r, 12, p.theme.card);
+        if let Some(title) = title {
+            let r = RECT {
+                left: p.at(EDGE + INSIDE),
+                top: r.top + p.px(8),
+                right: p.end(EDGE + INSIDE),
+                bottom: r.top + p.px(36),
+            };
+            p.label(title, r, 15, true, p.theme.text, DT_LEFT);
+        }
         let left = p.at(EDGE + INSIDE);
         let width = (p.end(EDGE + INSIDE) - left) / 7;
         for (i, (count, weekday)) in days.into_iter().enumerate() {
@@ -1057,6 +1181,7 @@ impl View {
         let tabs = [
             ("Live", Action::Live, Page::Live),
             ("History", Action::History, Page::History),
+            ("Checkup", Action::Checkup, Page::Checkup),
             ("Settings", Action::Settings, Page::Settings),
         ];
         let gap = p.px(3);
@@ -1084,6 +1209,224 @@ impl View {
         p.space(10);
         let text = "You can close this window. It keeps watching.";
         p.under_charts(text, &self.samples, log::now());
+        // What matters most for this use.
+        match self.settings.mode {
+            1 => {
+                let Some(game) = self.games.last() else { return };
+                p.space(12);
+                p.card(|p| {
+                    p.space(10);
+                    self.game(p, game, Some(Action::Games));
+                });
+            }
+            2 => {
+                p.space(12);
+                let about = match self.checkup.as_ref().map(Checkup::to_look_at) {
+                    None => "Drives, restarts and startup programs.".into(),
+                    Some(count) => to_look_at(count),
+                };
+                p.card(|p| {
+                    self.command(p, icon::HEALTH, "Checkup", &about, "Open", Action::Checkup);
+                });
+                self.show_gaming(p);
+            }
+            _ => {}
+        }
+    }
+
+    /// Brings back what is hidden for work.
+    fn show_gaming(&self, p: &mut Pen) {
+        if self.settings.hides_games() {
+            p.space(12);
+            self.button_row(p, &[("Show gaming parts", Action::ToggleAll)]);
+        }
+    }
+
+    /// Slow, health and startup programs, one at a time.
+    fn checkup(&self, p: &mut Pen) {
+        p.text("Checkup", 26, true, p.theme.text);
+        p.space(12);
+        let items = [0, 1, 2].map(|i| (LOOKS[i as usize], Action::Look(i), self.look == i));
+        self.parts(p, &items);
+        p.space(16);
+        self.part_of_checkup(p, self.look);
+    }
+
+    fn part_of_checkup(&self, p: &mut Pen, look: u8) {
+        match look {
+            0 => self.why_slow(p),
+            1 => self.health(p),
+            _ => self.starters(p),
+        }
+    }
+
+    fn why_slow(&self, p: &mut Pen) {
+        match &self.slow {
+            None => p.status(p.theme.bar, "Still watching"),
+            Some(found) if found.is_empty() => p.status(p.theme.good, "Nothing slows it down"),
+            Some(_) => p.status(p.theme.accent, "Here is why"),
+        }
+        p.space(4);
+        let text = match &self.slow {
+            None => "It needs a minute of readings first. Check again soon.",
+            Some(found) if found.is_empty() => {
+                "Nothing took too much lately. If it gets slow, check again."
+            }
+            Some(_) => "What took too much in the last minutes.",
+        };
+        p.text(text, 14, false, p.theme.soft);
+        p.space(14);
+        let found = self.slow.as_deref().unwrap_or_default();
+        if !found.is_empty() {
+            p.card(|p| {
+                for (i, f) in found.iter().enumerate() {
+                    if i > 0 {
+                        p.divider();
+                    }
+                    let part = Part::behind(f.cause).unwrap_or(Part::Cpu);
+                    let also: Vec<&str> = f.who.as_deref().into_iter().collect();
+                    let (about, color) = (apps::tidy(&f.about, &also), p.theme.parts[part as usize]);
+                    p.option_in(part.icon(), color, f.title, &about, 0, |_, _| {});
+                }
+            });
+            p.space(14);
+        }
+        self.button_row(p, &[("Check again", Action::Checkup)]);
+    }
+
+    fn health(&self, p: &mut Pen) {
+        let Some(checkup) = &self.checkup else {
+            return p.status(p.theme.bar, "Looking...");
+        };
+        let count = checkup.to_look_at();
+        p.status(if count == 0 { p.theme.good } else { p.theme.accent }, &to_look_at(count));
+        p.space(14);
+        p.card(|p| {
+            for (i, item) in checkup.items.iter().enumerate() {
+                if i > 0 {
+                    p.divider();
+                }
+                let icon = match item.kind {
+                    Kind::Drive => Part::Disk.icon(),
+                    Kind::Restart => icon::POWER,
+                    Kind::Update => icon::UPDATE,
+                    Kind::Battery => icon::BATTERY,
+                    Kind::Startup => icon::STOPWATCH,
+                    Kind::Upgrade => icon::UPGRADE,
+                };
+                let color = match item.state {
+                    State::Good => p.theme.good,
+                    State::Note => p.theme.soft,
+                    State::Look => p.theme.accent,
+                };
+                let width = item.place.map_or(0, |_| p.width("Open", 13, true) + p.px(28));
+                p.option_in(icon, color, &item.title, &item.about, width, |p, r| {
+                    if let Some(place) = item.place {
+                        let (y, action) = (p.y, Action::GoTo(place));
+                        p.y = r.top - p.px(2);
+                        p.button_at(r.left, "Open", action, self.state(action));
+                        p.y = y;
+                    }
+                });
+            }
+        });
+        p.space(12);
+        p.text("It only looks. It never changes anything.", 12, false, p.theme.soft);
+    }
+
+    fn starters(&self, p: &mut Pen) {
+        /// More do not fit on small screens.
+        const MOST: usize = 9;
+        let Some(checkup) = &self.checkup else {
+            return p.status(p.theme.bar, "Looking...");
+        };
+        let list = &checkup.starters;
+        let text = match list.len() {
+            0 => "No program starts with Windows.",
+            _ => "These start with Windows. Fewer make the start faster.",
+        };
+        p.text(text, 14, false, p.theme.soft);
+        p.space(14);
+        if !list.is_empty() {
+            p.card(|p| {
+                p.space(8);
+                for s in list.iter().take(MOST) {
+                    let size = p.px(18);
+                    let (left, top, line) = (p.at(EDGE + INSIDE), p.y, p.px(30));
+                    let icon = RECT {
+                        left,
+                        top: top + (line - size) / 2,
+                        right: left + size,
+                        bottom: top + (line - size) / 2 + size,
+                    };
+                    p.program_icon(s.file.as_deref().unwrap_or("x.exe"), None, icon);
+                    let r = RECT {
+                        left: icon.right + p.px(12),
+                        top,
+                        right: p.end(EDGE + INSIDE),
+                        bottom: top + line,
+                    };
+                    let name = s.file.as_deref().map_or(s.name.clone(), apps::show);
+                    p.label(&name, r, 14, false, p.theme.text, DT_LEFT);
+                    p.y += line;
+                }
+                p.space(8);
+            });
+            p.space(14);
+        }
+        if list.len() > MOST {
+            p.text(&format!("And {} more.", list.len() - MOST), 13, false, p.theme.soft);
+            p.space(10);
+        }
+        self.button_row(p, &[("Turn off in Windows Settings", Action::GoTo(Place::Startup))]);
+        p.space(12);
+        let text = "Apps from the Microsoft Store are listed only there. Leave antivirus and drivers on.";
+        p.text(text, 12, false, p.theme.soft);
+    }
+
+    /// Asks whether the answer was right, to improve the next version.
+    fn question(&self, p: &mut Pen, report: &Report) {
+        let answer = self.answers.iter().find(|a| a.0 == self.time).map(|a| a.1);
+        if self.example {
+            return;
+        }
+        if report.verdict == Verdict::Nothing {
+            p.space(10);
+            if answer.is_some() {
+                // A freeze right after another one is not listed twice.
+                let text = match self.saved.contains(&self.time) {
+                    true => "Noted, thank you. It is in History.",
+                    false => "Noted, thank you.",
+                };
+                p.text(text, 13, false, p.theme.soft);
+            } else {
+                let action = Action::Answer(Answer::Missed);
+                self.button_row(p, &[("But something did freeze", action)]);
+            }
+            return p.space(6);
+        }
+        // "Not sure" is neither right nor wrong.
+        let unsure = report.verdict == Verdict::NotSure && report.cause == Cause::Unknown;
+        if unsure || !self.saved.contains(&self.time) {
+            return;
+        }
+        p.space(8);
+        let (top, height) = (p.y, p.px(32));
+        let label = RECT { left: p.at(PAD), top, right: p.end(PAD), bottom: top + height };
+        let text = "Was this right?";
+        p.label(text, label, 14, true, p.theme.text, DT_LEFT);
+        let left = label.left + p.width(text, 14, true) + p.px(16);
+        let r = RECT { left, right: left + p.px(130), ..label };
+        p.round(r, 9, p.theme.track);
+        let item = |name, a| (name, Action::Answer(a), answer == Some(a));
+        self.pills(p, r, 13, &[item("Yes", Answer::Right), item("No", Answer::Wrong)]);
+        if answer.is_some() {
+            // Behind the buttons, so they stay under the mouse.
+            let r = RECT { left: r.right + p.px(14), ..label };
+            p.label("Thank you", r, 13, false, p.theme.soft, DT_LEFT);
+        }
+        p.y = top + height;
+        p.space(6);
     }
 
     fn headline(&self, p: &mut Pen) {
@@ -1111,7 +1454,7 @@ impl View {
             let most = now.and_then(|s| list(s).first());
             most.filter(|u| u.value >= least)
                 .map_or(("Nothing much".into(), String::new()), |u| {
-                    (u.name.to_string(), show(u.value))
+                    (apps::show(&u.name), show(u.value))
                 })
         };
         let percent = |v: f64| format!("{v:.0}%");
@@ -1146,29 +1489,52 @@ impl View {
         }
         let samples = &self.samples;
         let (label, headline, note) = report.title();
-        if let Some(label) = label {
-            p.text(label, 13, true, p.theme.accent);
-            p.space(2);
+        let top = p.y;
+        let (mut left, right) = (p.at(PAD), p.end(PAD));
+        if let Some(name) = named(report) {
+            let size = p.px(44);
+            let r = RECT {
+                left,
+                top: top + p.px(4),
+                right: left + size,
+                bottom: top + p.px(4) + size,
+            };
+            p.program_icon(name, Part::behind(report.cause), r);
+            left = r.right + p.px(14);
         }
-        p.text(headline, 26, true, p.theme.text);
+        if let Some(label) = label {
+            p.text_in(left, right, label, 13, true, p.theme.accent);
+        }
+        p.text_in(left, right, &apps::show(headline), 26, true, p.theme.text);
         let remarks: Vec<&str> = note.into_iter().chain(self.repeats.as_deref()).collect();
         if !remarks.is_empty() {
             p.space(2);
-            p.text(&remarks.join(". "), 13, false, p.theme.soft);
+            p.text_in(left, right, &remarks.join(". "), 13, false, p.theme.soft);
+        }
+        if named(report).is_some() {
+            p.y = p.y.max(top + p.px(52));
         }
         p.space(14);
         for line in &report.details {
-            p.text(line, 15, false, p.theme.text);
+            p.text(&tidy(report, line), 15, false, p.theme.text);
             p.space(6);
         }
         if let Some(tip) = &report.tip {
             p.space(8);
             p.text("What you can do", 13, true, p.theme.accent);
             p.space(2);
-            p.text(tip, 15, false, p.theme.text);
+            p.text(&tidy(report, tip), 15, false, p.theme.text);
             p.space(6);
         }
+        self.question(p, report);
         p.space(14);
+        // There are no readings from before a sudden shutdown.
+        if samples.is_empty() {
+            if bottom.is_none() {
+                p.button(copy, Action::Copy, self.state(Action::Copy));
+            }
+            return;
+        }
         let rows = self.rows();
         let tile = match bottom {
             Some(bottom) => p.tile_height(bottom - p.y - p.px(28), rows.len(), 64, 220),
@@ -1235,14 +1601,16 @@ impl View {
     fn history(&self, p: &mut Pen, bottom: Option<i32>) {
         p.text("History", 26, true, p.theme.text);
         p.space(12);
+        let hides = self.settings.hides_games();
+        let list = if hides && self.list == 2 { 0 } else { self.list };
         let items = [
-            ("Freezes", Action::List(0), self.list == 0),
-            ("Programs", Action::List(1), self.list == 1),
-            ("Games", Action::List(2), self.list == 2),
+            ("Freezes", Action::List(0), list == 0),
+            ("Programs", Action::List(1), list == 1),
+            ("Games", Action::List(2), list == 2),
         ];
-        self.parts(p, &items);
+        self.parts(p, if hides { &items[..2] } else { &items });
         p.space(14);
-        match self.list {
+        match list {
             0 => self.freezes(p, bottom),
             1 => self.offenders(p, bottom),
             _ => self.games(p, bottom),
@@ -1263,9 +1631,11 @@ impl View {
             _ if self.entries.is_empty() => {
                 "Nothing yet. When something freezes, it shows up here.".to_string()
             }
-            Some(name) => format!("Only {name}."),
+            Some(name) => format!("Only {}.", apps::show(name)),
             None => match log::repeat_offender(&self.entries, log::now()) {
-                Some((name, count)) => format!("{name} came up {count} times in the last 7 days."),
+                Some((name, count)) => {
+                    format!("{} came up {count} times in the last 7 days.", apps::show(name))
+                }
                 None => "No program came up more than once in the last 7 days.".into(),
             },
         };
@@ -1275,7 +1645,7 @@ impl View {
             return;
         }
         if bottom.is_some() && self.filter.is_none() {
-            self.week(p);
+            self.week(p, None);
             p.space(12);
         }
         let fit = self.fitting(p, bottom, 14 + 30 + 12 + 18);
@@ -1326,7 +1696,9 @@ impl View {
                     n => format!("{n} times"),
                 };
                 let color = color_of(o.cause, p.theme);
-                p.entry(color, &o.name, &about, &count, Some((open, self.state(open))), false);
+                let icon = (o.name.as_str(), Part::behind(o.cause));
+                let open = Some((open, self.state(open)));
+                p.entry(color, icon, &apps::show(&o.name), &about, &count, open, false);
             }
         });
         p.space(12);
@@ -1350,30 +1722,37 @@ impl View {
         p.card(|p| {
             p.space(10);
             for g in self.games.iter().rev().take(fit) {
-                let color = match (g.freezes, g.stutters) {
-                    (0, 0) => p.theme.good,
-                    (0, _) => p.theme.accent,
-                    _ => p.theme.hot,
-                };
-                p.entry(color, &g.name, &g.about(), &when(g.time), None, false);
+                self.game(p, g, None);
             }
         });
     }
 
+    fn game(&self, p: &mut Pen, g: &Session, open: Option<Action>) {
+        let color = match (g.freezes, g.stutters) {
+            (0, 0) => p.theme.good,
+            (0, _) => p.theme.accent,
+            _ => p.theme.hot,
+        };
+        let mut about = g.about();
+        if let Some(compared) = g.compared(&self.games) {
+            about = format!("{compared}. {about}");
+        }
+        let open = open.map(|action| (action, self.state(action)));
+        let name = apps::show(&g.name);
+        p.entry(color, (&g.name, None), &name, &about, &when(g.time), open, false);
+    }
+
     fn rows_of(&self, p: &mut Pen, entries: &[&Entry]) {
         for e in entries {
-            let name = if e.name.is_empty() {
-                "Not sure"
-            } else {
-                &e.name
-            };
+            let icon = (e.name.as_str(), Part::behind(e.cause));
             let how = if e.auto { ", noticed by itself" } else { "" };
             let open = Action::Open(e.time);
             let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
             let cause = format!("{}{how}", e.cause.text());
             // The large window shows the report next to the list.
             let shown = self.wide && self.report.is_some() && self.time == e.time;
-            p.entry(color_of(e.cause, p.theme), name, &cause, &when(e.time), open, shown);
+            let color = color_of(e.cause, p.theme);
+            p.entry(color, icon, &e.title(), &cause, &when(e.time), open, shown);
         }
     }
 
@@ -1416,7 +1795,8 @@ impl View {
         about: &str,
         items: &[(&str, Action, bool)],
     ) {
-        let width = p.px(54) * items.len() as i32 + p.px(6);
+        let widest = items.iter().map(|i| p.width(i.0, 12, true)).max().unwrap_or(0);
+        let width = (widest + p.px(14)).max(p.px(54)) * items.len() as i32 + p.px(6);
         p.option(icon, name, about, width, |p, r| {
             let r = RECT {
                 top: r.top - p.px(2),
@@ -1438,6 +1818,16 @@ impl View {
         });
     }
 
+    fn mode(&self, p: &mut Pen) {
+        let mode = self.settings.mode;
+        let items = [
+            ("Gaming", Action::Mode(1), mode == 1),
+            ("Balanced", Action::Mode(0), mode == 0),
+            ("Work", Action::Mode(2), mode == 2),
+        ];
+        self.choice(p, icon::USER, "Used for", "Changes what you see.", &items);
+    }
+
     fn general(&self, p: &mut Pen) {
         let shortcut = self.settings.shortcut();
         let about = if self.capturing {
@@ -1452,6 +1842,15 @@ impl View {
         } else {
             shortcut.split('+').collect()
         };
+        p.card(|p| {
+            self.mode(p);
+            if self.settings.mode == 2 {
+                p.divider();
+                let about = "Graphics card, games and stutters.";
+                self.toggle(p, icon::GAME, "Show gaming parts too", about, Action::ToggleAll);
+            }
+        });
+        p.space(12);
         p.card(|p| {
             let about = "Starts quietly, without this window.";
             self.toggle(p, icon::POWER, "Start with Windows", about, Action::ToggleStartup);
@@ -1482,6 +1881,16 @@ impl View {
     }
 
     fn watching(&self, p: &mut Pen) {
+        if self.settings.hides_games() {
+            p.card(|p| {
+                let about = "Adds them to History quietly.";
+                self.toggle(p, icon::PAUSE, "Notice freezes by itself", about, Action::ToggleAuto);
+                p.divider();
+                let about = "Pings 1.1.1.1. Not your download speed.";
+                self.toggle(p, icon::GLOBE, "Check the ping", about, Action::ToggleNet);
+            });
+            return self.show_gaming(p);
+        }
         p.card(|p| {
             let about = "Adds them to History quietly.";
             self.toggle(p, icon::PAUSE, "Notice freezes by itself", about, Action::ToggleAuto);
@@ -1503,8 +1912,8 @@ impl View {
             let about = "How long you played and how it went.";
             self.toggle(p, icon::GAME, "Remember games", about, Action::ToggleGames);
             p.divider();
-            let about = "Only pings your router and 1.1.1.1.";
-            self.toggle(p, icon::GLOBE, "Check the internet", about, Action::ToggleNet);
+            let about = "Pings 1.1.1.1. Not your download speed.";
+            self.toggle(p, icon::GLOBE, "Check the ping", about, Action::ToggleNet);
         });
     }
 
@@ -1520,12 +1929,14 @@ impl View {
             let about = "Before it makes the PC slow.";
             self.toggle(p, Part::Memory.icon(), "Warn when memory is full", about, Action::ToggleWarnMemory);
             p.divider();
-            let about = "When it slows down. NVIDIA only.";
-            self.toggle(p, Part::Heat.icon(), "Warn about a hot graphics card", about, Action::ToggleWarnHeat);
-            p.divider();
-            let about = "Time played, heat, freezes and stutters.";
-            self.toggle(p, icon::GAME, "Sum up after a game", about, Action::ToggleSumUp);
-            p.divider();
+            if !self.settings.hides_games() {
+                let about = "When it slows down. NVIDIA only.";
+                self.toggle(p, Part::Heat.icon(), "Warn about a hot graphics card", about, Action::ToggleWarnHeat);
+                p.divider();
+                let about = "Time played, heat, freezes and stutters.";
+                self.toggle(p, icon::GAME, "Sum up after a game", about, Action::ToggleSumUp);
+                p.divider();
+            }
             self.toggle(p, icon::SOUND, "Sound", "Notices make a sound.", Action::ToggleSound);
         });
     }
@@ -1543,6 +1954,9 @@ impl View {
             let about = "Freezes, reports, games and settings.";
             self.command(p, icon::FOLDER, "Your files", about, "Open", Action::Folder);
             p.divider();
+            let about = "One file to send, to improve WhyLag?.";
+            self.command(p, icon::EXPORT, "Export for testing", about, "Export", Action::Export);
+            p.divider();
             let about = "Freezes, reports and games.";
             self.command(p, icon::DELETE, "Clear history", about, "Clear", Action::ClearHistory);
         });
@@ -1551,7 +1965,39 @@ impl View {
     }
 }
 
+fn first_sort(settings: &Settings) -> Part {
+    if settings.mode == 1 { Part::Graphics } else { Part::Cpu }
+}
+
+fn to_look_at(count: usize) -> String {
+    match count {
+        0 => "All good".into(),
+        1 => "1 thing to look at".into(),
+        n => format!("{n} things to look at"),
+    }
+}
+
+/// The program or thing a report is about.
+fn named(report: &Report) -> Option<&str> {
+    match &report.verdict {
+        Verdict::Culprit(name, _)
+        | Verdict::Froze(name)
+        | Verdict::Stuttered(name)
+        | Verdict::Crashed(name) => Some(name),
+        Verdict::Nothing | Verdict::NotSure => None,
+    }
+}
+
+/// A sentence of a report with the real names of programs.
+fn tidy(report: &Report, line: &str) -> String {
+    let own: Vec<&str> = named(report).into_iter().chain(report.frozen.as_deref()).collect();
+    apps::tidy(line, &own)
+}
+
 fn color_of(cause: Cause, theme: &Theme) -> COLORREF {
+    if matches!(cause, Cause::Crash | Cause::Shutdown | Cause::Hardware) {
+        return theme.hot;
+    }
     Part::behind(cause).map_or(theme.bar, |part| theme.parts[part as usize])
 }
 
@@ -1611,7 +2057,7 @@ fn used_text(program: &Program, part: Part) -> String {
     }
 }
 
-/// Chart height for the internet: 300 ms or no answer fills it.
+/// Chart height for the ping: 300 ms or no answer fills it.
 fn net_level(s: &Sample) -> f64 {
     s.net
         .map_or(0.0, |n| n.ms.map_or(100.0, |ms| (ms / 3.0).min(100.0)))
@@ -2045,13 +2491,47 @@ impl Pen<'_> {
     }
 
     /// An icon at the left of a box.
-    fn symbol(&mut self, icon: &str, mut r: RECT, size: i32, color: COLORREF) {
+    fn symbol(&mut self, icon: &str, r: RECT, size: i32, color: COLORREF) {
+        self.symbol_at(icon, r, size, color, DT_LEFT);
+    }
+
+    fn symbol_at(
+        &mut self,
+        icon: &str,
+        mut r: RECT,
+        size: i32,
+        color: COLORREF,
+        align: DRAW_TEXT_FORMAT,
+    ) {
         if self.draw {
             self.face(size, Face::Icons, color);
             let mut units: Vec<u16> = icon.encode_utf16().collect();
-            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT;
+            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align;
             unsafe { DrawTextW(self.dc, &mut units, &mut r, format) };
         }
+    }
+
+    /// The icon of a program in a square. Until it is loaded, or for something
+    /// that is no program, a symbol for the part of the PC or the kind of thing.
+    fn program_icon(&mut self, name: &str, part: Option<Part>, r: RECT) {
+        if !self.draw {
+            return;
+        }
+        let size = r.right - r.left;
+        if let Some(icon) = apps::icon(name, size) {
+            let _ = unsafe { DrawIconEx(self.dc, r.left, r.top, icon, size, size, 0, None, DI_NORMAL) };
+            return;
+        }
+        let program = name.to_ascii_lowercase().ends_with(".exe");
+        let (symbol, color) = match part {
+            _ if program => (icon::PROGRAM, self.theme.soft),
+            _ if name.starts_with("Windows") => (icon::GEAR, self.theme.soft),
+            Some(part) => (part.icon(), self.theme.parts[part as usize]),
+            None => (icon::UNKNOWN, self.theme.soft),
+        };
+        // Font sizes are not in pixels of this screen, but scaled ones.
+        let points = size * 96 / self.dpi * 7 / 8;
+        self.symbol_at(symbol, r, points, color, DT_CENTER);
     }
 
     fn width(&mut self, text: &str, size: i32, bold: bool) -> i32 {
@@ -2218,6 +2698,18 @@ impl Pen<'_> {
         width: i32,
         control: impl Fn(&mut Self, RECT),
     ) {
+        self.option_in(icon, self.theme.accent, name, about, width, control);
+    }
+
+    fn option_in(
+        &mut self,
+        icon: &str,
+        color: COLORREF,
+        name: &str,
+        about: &str,
+        width: i32,
+        control: impl Fn(&mut Self, RECT),
+    ) {
         self.space(11);
         let top = self.y;
         let left = self.at(EDGE + INSIDE);
@@ -2232,7 +2724,7 @@ impl Pen<'_> {
             right: from,
             bottom,
         };
-        self.symbol(icon, r, 18, self.theme.accent);
+        self.symbol(icon, r, 18, color);
         let height = self.px(26);
         let top = top + (bottom - top - height) / 2;
         control(
@@ -2266,10 +2758,13 @@ impl Pen<'_> {
         self.shape(r, size as f32 / 2.0, None, color);
     }
 
-    /// One past freeze. With a report, a click opens it.
+    /// One past freeze. With a report, a click opens it. The icon belongs to a
+    /// program or else to a part, and carries a dot in the color of the cause.
+    #[allow(clippy::too_many_arguments)]
     fn entry(
         &mut self,
         color: COLORREF,
+        (program, part): (&str, Option<Part>),
         name: &str,
         cause: &str,
         when: &str,
@@ -2279,6 +2774,7 @@ impl Pen<'_> {
         let (left, right) = (self.at(PAD), self.end(PAD));
         let middle = right - self.px(110);
         let (top, half) = (self.y, self.px(20));
+        let mut back = self.theme.card;
         if let Some((action, (hover, focus))) = open {
             let m = self.px(6);
             let r = RECT {
@@ -2288,16 +2784,27 @@ impl Pen<'_> {
                 bottom: top + half * 2 + self.px(3),
             };
             if hover || shown {
-                self.round(r, 8, if shown { self.theme.raised } else { self.theme.line });
+                back = if shown { self.theme.raised } else { self.theme.line };
+                self.round(r, 8, back);
             }
             if focus {
                 self.outline(r, 8);
             }
             self.buttons.push((r, action));
         }
-        let size = self.px(8);
-        self.dot(left, top + (half - size) / 2 + self.px(1), size, color);
-        let left = left + self.px(18);
+        let size = self.px(26);
+        let icon = RECT {
+            left,
+            top: top + half - self.px(1) - size / 2,
+            right: left + size,
+            bottom: top + half - self.px(1) - size / 2 + size,
+        };
+        self.program_icon(program, part, icon);
+        let (dot, ring) = (self.px(9), self.px(2));
+        let (x, y) = (icon.right - dot + ring, icon.bottom - dot + ring);
+        self.dot(x - ring, y - ring, dot + ring * 2, back);
+        self.dot(x, y, dot, color);
+        let left = icon.right + self.px(12);
         let first = RECT {
             left,
             top,

@@ -5,7 +5,7 @@ use crate::{
     analyze::{Cause, Confidence, Report, Verdict},
     log::folder,
     heat::Heat,
-    model::{DiskUse, GpuUse, NetUse, Sample},
+    model::{DiskUse, GpuUse, NetUse, Sample, Usage},
     stutter::Hitches,
 };
 use std::{fmt::Write, fs, path::PathBuf};
@@ -42,7 +42,53 @@ pub fn save(time: u64, report: &Report, samples: &[Sample]) {
 }
 
 pub fn load(time: u64) -> Option<(Report, Vec<Sample>)> {
-    from_text(&fs::read_to_string(reports()?.join(format!("{time}.txt"))).ok()?)
+    from_text(&raw(time)?)
+}
+
+/// The file as it is.
+pub fn raw(time: u64) -> Option<String> {
+    fs::read_to_string(reports()?.join(format!("{time}.txt"))).ok()
+}
+
+/// The biggest users during the minute, and readings that no chart shows. Only
+/// an exported file needs them, to find out why an answer was wrong.
+fn evidence(samples: &[Sample]) -> String {
+    const SHOWN: usize = 3;
+    type List = fn(&Sample) -> &Vec<Usage>;
+    let lists: [(&str, List); 5] = [
+        ("cpu", |s| &s.top_cpu),
+        ("memory", |s| &s.top_ram),
+        ("graphics", |s| &s.top_gpu),
+        ("graphics memory", |s| &s.top_vram),
+        ("disk", |s| &s.top_io),
+    ];
+    let mut out = String::new();
+    for (what, list) in lists {
+        // The highest of each program, not the average, so short peaks count.
+        let mut most: Vec<(&str, f64)> = Vec::new();
+        for u in samples.iter().flat_map(list) {
+            match most.iter_mut().find(|m| m.0 == &*u.name) {
+                Some(m) => m.1 = m.1.max(u.value),
+                None => most.push((&u.name, u.value)),
+            }
+        }
+        most.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (name, value) in most.into_iter().take(SHOWN) {
+            let name = name.replace(['\t', '\r', '\n'], " ");
+            let _ = writeln!(out, "top\t{what}\t{value:.1}\t{name}");
+        }
+    }
+    let peak = |value: fn(&Sample) -> f64| samples.iter().map(value).fold(0.0, f64::max);
+    let others = [
+        ("hard faults per second", peak(|s| s.hard_faults)),
+        ("disk ms per request", peak(|s| s.disk.as_ref().map_or(0.0, |d| d.latency_ms))),
+        ("promised memory %", peak(|s| 100.0 * s.commit_total as f64 / s.commit_limit.max(1) as f64)),
+        ("longest stutter ms", peak(|s| s.hitches.longest_ms)),
+    ];
+    for (what, value) in others {
+        let _ = writeln!(out, "peak\t{what}\t{value:.1}");
+    }
+    out
 }
 
 /// Forgets everything before this time.
@@ -67,6 +113,8 @@ fn to_text(report: &Report, samples: &[Sample]) -> String {
         Verdict::Culprit(name, c) => (c.text(), name.as_str()),
         Verdict::Froze(name) => ("Froze", name.as_str()),
         Verdict::Stuttered(name) => ("Stuttered", name.as_str()),
+        Verdict::Crashed(name) => ("Crashed", name.as_str()),
+        Verdict::Nothing => ("Nothing", ""),
         Verdict::NotSure => ("Not sure", ""),
     };
     let _ = writeln!(out, "verdict\t{kind}\t{}", clean(name));
@@ -81,6 +129,9 @@ fn to_text(report: &Report, samples: &[Sample]) -> String {
     }
     if let Some(tip) = &report.tip {
         let _ = writeln!(out, "tip\t{}", clean(tip));
+    }
+    if !samples.is_empty() {
+        out += &evidence(samples);
     }
     // Only what the charts need. "-" stands for "not known".
     let part = |v: Option<f64>| v.map_or("-".into(), |v| format!("{v:.1}"));
@@ -125,6 +176,8 @@ fn from_text(text: &str) -> Option<(Report, Vec<Sample>)> {
                 report.verdict = match kind {
                     "Froze" => Verdict::Froze(name.into()),
                     "Stuttered" => Verdict::Stuttered(name.into()),
+                    "Crashed" => Verdict::Crashed(name.into()),
+                    "Nothing" => Verdict::Nothing,
                     "Not sure" => Verdict::NotSure,
                     _ => Verdict::Culprit(name.into(), Confidence::from_text(kind)?),
                 };
@@ -216,6 +269,7 @@ mod tests {
                 router_ok: None,
             }),
             hung: Some("other.exe".into()),
+            top_cpu: vec![Usage { name: "my game.exe".into(), value: 55.5 }],
             hitches: Hitches {
                 count: 3,
                 longest_ms: 120.0,
@@ -227,7 +281,10 @@ mod tests {
             dt: 1.0,
             ..Default::default()
         };
-        let (r, s) = from_text(&to_text(&report, &[full, empty])).unwrap();
+        let text = to_text(&report, &[full, empty]);
+        assert!(text.contains("top\tcpu\t55.5\tmy game.exe\n"));
+        assert!(text.contains("peak\tlongest stutter ms\t120.0\n"));
+        let (r, s) = from_text(&text).unwrap();
         assert_eq!(r.verdict, report.verdict);
         assert_eq!((r.cause, r.closed, r.lasted), (Cause::Cpu, true, 8.0));
         assert_eq!(r.details, ["one two", "three"]);

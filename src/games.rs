@@ -1,11 +1,13 @@
 //! Sums up each time a game was played, in one small text file on this PC.
 
-use crate::{log::folder, model::Sample, stutter::Recent};
+use crate::{apps, log::folder, model::Sample, stutter::Recent};
 use std::{fs, path::PathBuf, sync::Arc};
 
 const KEEP: usize = 200;
 /// Shorter ones are not worth a line.
 const LEAST: f64 = 180.0;
+/// So much play before a comparison means something.
+const ENOUGH: (usize, f64) = (3, 3600.0);
 /// Away from the game this long, it counts as over.
 const AWAY: f64 = 300.0;
 
@@ -46,7 +48,33 @@ impl Session {
         text
     }
 
-    fn line(&self) -> String {
+    /// Compares it with the earlier ones of the same game, once there are enough.
+    pub fn compared(&self, all: &[Self]) -> Option<&'static str> {
+        let before = |s: &&Self| s.name == self.name && s.time < self.time;
+        let before: Vec<&Self> = all.iter().filter(before).collect();
+        let hours = before.iter().map(|s| s.secs).sum::<f64>() / 3600.0;
+        if before.len() < ENOUGH.0 || hours * 3600.0 < ENOUGH.1 {
+            return None;
+        }
+        let trouble = |s: &Self| (s.freezes + s.stutters) as f64;
+        let usual = before.iter().map(|s| trouble(s)).sum::<f64>() / hours;
+        // What this one would have had if it had gone as usual.
+        let expected = usual * self.secs / 3600.0;
+        let now = trouble(self);
+        let warm: Vec<f64> = before.iter().map(|s| s.hottest).filter(|h| *h > 0.0).collect();
+        let warm = (!warm.is_empty()).then(|| warm.iter().sum::<f64>() / warm.len() as f64);
+        Some(if now >= 2.0 && now >= expected * 2.0 {
+            "Worse than usual"
+        } else if expected >= 2.0 && now <= expected / 2.0 {
+            "Better than usual"
+        } else if warm.is_some_and(|w| self.hottest >= w + 8.0) {
+            "Hotter than usual"
+        } else {
+            "As usual"
+        })
+    }
+
+    pub(crate) fn line(&self) -> String {
         let name = self.name.replace(['\t', '\r', '\n'], " ");
         let Self { time, secs, hottest, freezes, stutters, .. } = self;
         format!("{time}\t{secs:.0}\t{hottest:.0}\t{freezes}\t{stutters}\t{name}\n")
@@ -83,6 +111,7 @@ fn save(list: &[Session]) {
 }
 
 pub fn add(session: Session) {
+    apps::remember(&session.name);
     let mut list = read();
     list.push(session);
     save(&list[list.len().saturating_sub(KEEP)..]);
@@ -188,6 +217,26 @@ mod tests {
         let s = Session { freezes: 0, stutters: 2, ..s };
         assert_eq!(s.about(), "1 h 5 min, up to 71 °C, no freezes, stuttered 2 times");
         assert_eq!(Session::parse("damaged"), None);
+    }
+
+    #[test]
+    fn a_game_is_compared_with_earlier_ones() {
+        let session = |time, stutters, hottest| Session {
+            time,
+            name: "a.exe".into(),
+            secs: 3600.0,
+            hottest,
+            freezes: 0,
+            stutters,
+        };
+        let calm = [session(1, 1, 70.0), session(2, 0, 70.0), session(3, 1, 70.0)];
+        assert_eq!(session(9, 5, 70.0).compared(&calm), Some("Worse than usual"));
+        assert_eq!(session(9, 1, 70.0).compared(&calm), Some("As usual"));
+        assert_eq!(session(9, 0, 80.0).compared(&calm), Some("Hotter than usual"));
+        assert_eq!(session(9, 5, 70.0).compared(&calm[..2]), None);
+        assert_eq!(session(2, 5, 70.0).compared(&calm), None); // later ones do not count
+        let bad = [session(1, 6, 70.0), session(2, 6, 70.0), session(3, 6, 70.0)];
+        assert_eq!(session(9, 1, 70.0).compared(&bad), Some("Better than usual"));
     }
 
     #[test]
