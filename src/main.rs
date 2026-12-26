@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use view::{Action, Help, Load, Page, Update, View, load};
+use view::{Action, Help, Load, Page, Sending, Update, View, load};
 use whylag::{
     analyze::{Verdict, analyze_with, sudden_shutdown},
     apps,
@@ -27,7 +27,7 @@ use whylag::{
     model::Sample,
     net::Net,
     sampler::{self, Event, last_minute, minute_until},
-    saved,
+    saved, send,
     settings::{self, Settings},
     stutter::Stutter,
     update::{self, Found},
@@ -48,7 +48,7 @@ use windows::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             LibraryLoader::GetModuleHandleW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Threading::CreateMutexW,
+            Threading::{CreateMutexW, GetCurrentThreadId},
         },
         UI::{
             HiDpi::{
@@ -56,7 +56,7 @@ use windows::{
                 GetDpiForWindow, SetProcessDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
-                GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, TME_LEAVE,
+                GetDoubleClickTime, GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, TME_LEAVE,
                 TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL,
                 VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
             },
@@ -90,6 +90,8 @@ const WM_PROGRAM: u32 = WM_APP + 5;
 const WM_CHECKED: u32 = WM_APP + 6;
 /// Looking for a newer version or downloading it is done.
 const WM_UPDATE: u32 = WM_APP + 7;
+/// Sending an export is done.
+const WM_SENT: u32 = WM_APP + 8;
 const MENU_SHOW: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_LIVE: usize = 3;
@@ -142,9 +144,15 @@ struct App {
     shared: Arc<Mutex<Settings>>,
     alerts: Arc<Mutex<Vec<Alert>>>,
     /// The result of the checkup, from the thread that made it.
-    checked: Arc<Mutex<Option<Checkup>>>,
+    checked: Arc<Mutex<Option<(u32, Checkup)>>>,
+    /// The number of the last checkup. The results of earlier ones are outdated.
+    checkups: u32,
+    /// When a startup program was last turned on or off.
+    switched: Option<Instant>,
     /// What came out of looking for a newer version, from its thread.
     found: Arc<Mutex<Option<Found>>>,
+    /// The number of the sent export or what went wrong, from its thread.
+    sent: Arc<Mutex<Option<Result<String, &'static str>>>>,
     asked: Option<Asked>,
     /// Readings from before this say nothing about why it is slow now,
     /// because the user closed something.
@@ -189,6 +197,36 @@ fn message(window: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGE
     let text: Vec<String> = text.split("\n\n").map(tr).collect();
     let style = if lang::arabic() { style | MB_RTLREADING | MB_RIGHT } else { style };
     unsafe { MessageBoxW(window, &HSTRING::from(text.join("\n\n")), w!("WhyLag?"), style) }
+}
+
+thread_local! {
+    /// What the buttons of the next question say.
+    static BUTTONS: RefCell<Option<[HSTRING; 3]>> = const { RefCell::new(None) };
+}
+
+/// A question with three buttons of its own: IDYES, IDNO and IDCANCEL.
+fn named_message(window: HWND, text: &str, buttons: [&str; 3]) -> MESSAGEBOX_RESULT {
+    /// Windows has no other way to name them without newer controls.
+    unsafe extern "system" fn name(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code == HCBT_ACTIVATE as i32 {
+            let window = HWND(w.0 as _);
+            if unsafe { GetDlgItem(Some(window), IDYES.0) }.is_ok()
+                && let Some(names) = BUTTONS.take()
+            {
+                for (id, name) in [IDYES, IDNO, IDCANCEL].into_iter().zip(&names) {
+                    let _ = unsafe { SetDlgItemTextW(window, id.0, name) };
+                }
+            }
+        }
+        unsafe { CallNextHookEx(None, code, w, l) }
+    }
+    BUTTONS.set(Some(buttons.map(|b| HSTRING::from(tr(b)))));
+    let hook = unsafe { SetWindowsHookExW(WH_CBT, Some(name), None, GetCurrentThreadId()) };
+    let Ok(hook) = hook else { return IDCANCEL }; // never ask with the wrong buttons
+    let answer = message(Some(window), text, MB_YESNOCANCEL | MB_ICONQUESTION);
+    let _ = unsafe { UnhookWindowsHookEx(hook) };
+    BUTTONS.set(None);
+    answer
 }
 
 /// Started from the list of apps in Windows.
@@ -383,7 +421,10 @@ fn main() -> windows::core::Result<()> {
             shared,
             alerts,
             checked: Default::default(),
+            checkups: 0,
+            switched: None,
             found: Default::default(),
+            sent: Default::default(),
             asked: None,
             helped: 0.0,
             unseen: false,
@@ -643,11 +684,19 @@ fn look_at_closing(window: HWND) {
 
 /// Looks at the PC on another thread, because a slow disk can take its time.
 fn check_up(window: HWND) {
-    let Some(result) = with_app(|app| app.checked.clone()) else { return };
+    let next = |app: &mut App| {
+        app.checkups += 1;
+        (app.checkups, app.checked.clone())
+    };
+    let Some((number, result)) = with_app(next) else { return };
     let window = window.0 as isize;
     std::thread::spawn(move || {
         let checkup = health::check();
-        *result.lock().unwrap() = Some(checkup);
+        let mut result = result.lock().unwrap();
+        if result.as_ref().is_none_or(|r| r.0 < number) {
+            *result = Some((number, checkup));
+        }
+        drop(result);
         let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_CHECKED, WPARAM(0), LPARAM(0)) };
     });
 }
@@ -970,6 +1019,12 @@ fn act(window: HWND, action: Action) {
         Action::Help => return help(window),
         Action::Close(index) => return close_program(window, index),
         Action::Starter(index) => {
+            // It moves to another group, so the second half of a double click
+            // would hit the program that took its place.
+            let wait = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
+            if with_app(|app| app.switched.is_some_and(|s| s.elapsed() < wait)) != Some(false) {
+                return;
+            }
             let about = "WhyLag? may not change startup programs yet. It only uses the same switch as Windows Settings.";
             if !allowed(window, |s| &mut s.may_startup, about) {
                 return present(window);
@@ -978,6 +1033,8 @@ fn act(window: HWND, action: Action) {
             if with_app(checkup).flatten() != Some(true) {
                 message(Some(window), "Windows did not allow the change.", MB_ICONERROR);
             }
+            with_app(|app| app.switched = Some(Instant::now()));
+            check_up(window); // shows what Windows really noted
         }
         Action::Settings => return open(window, Page::Settings),
         Action::Update => return update(window),
@@ -1047,6 +1104,7 @@ fn act(window: HWND, action: Action) {
             return;
         }
         Action::Export => return export_now(window),
+        Action::Send => return send_now(window),
         Action::Group(group) => {
             stop_capture(window);
             with_app(|app| app.view.set_group(group));
@@ -1131,6 +1189,62 @@ fn export_now(window: HWND) {
         Err(e) => {
             message(Some(window), &format!("The file could not be saved.\n\n{e}"), MB_ICONERROR);
         }
+    }
+}
+
+/// Asks, and sends exactly the text that the user could look at.
+fn send_now(window: HWND) {
+    if with_app(|app| matches!(app.view.sending, Sending::Now)) != Some(false) {
+        return;
+    }
+    let text = send::text();
+    let about = "Send the last 30 days to the developer of WhyLag?\n\n\
+         In it: past freezes and their reports, games, names of programs, and your processor, \
+         memory, graphics card and Windows version.\n\n\
+         Your name and folders are not in it. Only the developer can read it, and it is deleted after 90 days.";
+    let shown = log::folder().map(|f| f.join("to-send.txt"));
+    let answer = loop {
+        let answer = named_message(window, about, ["Send", "Look at it", "Cancel"]);
+        let Some(file) = shown.as_ref().filter(|_| answer == IDNO) else { break answer };
+        match std::fs::write(file, &text) {
+            Ok(()) => {
+                let file = HSTRING::from(file.as_path());
+                unsafe { ShellExecuteW(None, w!("open"), &file, None, None, SW_SHOWNORMAL) };
+            }
+            Err(e) => {
+                message(Some(window), &format!("The file could not be saved.\n\n{e}"), MB_ICONERROR);
+            }
+        }
+    };
+    if let Some(file) = shown {
+        let _ = std::fs::remove_file(file);
+    }
+    if answer != IDYES {
+        return;
+    }
+    let Some(result) = with_app(|app| {
+        app.view.sending = Sending::Now;
+        app.sent.clone()
+    }) else {
+        return;
+    };
+    let target = window.0 as isize;
+    std::thread::spawn(move || {
+        *result.lock().unwrap() = Some(send::send(&text));
+        let _ = unsafe { PostMessageW(Some(HWND(target as _)), WM_SENT, WPARAM(0), LPARAM(0)) };
+    });
+    present(window);
+}
+
+fn sent(window: HWND) {
+    with_app(|app| {
+        if let Some(result) = app.sent.lock().unwrap().take() {
+            app.view.sending = result.map_or_else(Sending::Failed, Sending::Sent);
+        }
+    });
+    if unsafe { IsWindowVisible(window) }.as_bool() {
+        fit(window);
+        redraw(window);
     }
 }
 
@@ -1403,7 +1517,8 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
         WM_CHECKED => {
             with_app(|app| {
-                if let Some(checkup) = app.checked.lock().unwrap().take() {
+                let result = app.checked.lock().unwrap().take();
+                if let Some((_, checkup)) = result.filter(|r| r.0 == app.checkups) {
                     app.view.checkup = Some(checkup);
                 }
             });
@@ -1413,6 +1528,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
         }
         WM_UPDATE => updated(window),
+        WM_SENT => sent(window),
         WM_FROZE => froze(window, w.0 != 0, l.0 as u64),
         WM_TIMER if w.0 == NOTICE_TIMER => try_notice(window),
         WM_TRAY => match l.0 as u32 {
@@ -1445,6 +1561,14 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             with_app(|app| app.view.paint(window));
         }
         WM_SIZE => resized(window, w.0 as u32, point(l)),
+        WM_ACTIVATE => {
+            // The user may come back from Windows Settings.
+            let looking = with_app(|app| app.view.page == Page::Checkup) == Some(true);
+            if w.0 & 0xFFFF != 0 && looking && unsafe { IsWindowVisible(window) }.as_bool() {
+                check_up(window);
+            }
+            return unsafe { DefWindowProcW(window, message, w, l) };
+        }
         WM_ERASEBKGND => return LRESULT(1), // paint covers everything
         WM_KEYDOWN => key_down(window, VIRTUAL_KEY(w.0 as u16)),
         // Alt and F10 combinations, only while choosing a shortcut.
@@ -1554,4 +1678,33 @@ fn hide(window: HWND) {
     stop_live(window);
     stop_capture(window);
     let _ = unsafe { ShowWindow(window, SW_HIDE) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shows a question for a moment: cargo test --bins -- --ignored
+    #[test]
+    #[ignore]
+    fn the_buttons_have_their_names_and_answers() {
+        for (language, first) in [(1, "Send"), (2, "أرسل")] {
+            lang::choose(language);
+            for wanted in [IDYES, IDNO, IDCANCEL] {
+                let click = std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        std::thread::sleep(Duration::from_millis(30));
+                        let Ok(found) = (unsafe { FindWindowW(w!("#32770"), w!("WhyLag?")) }) else { continue };
+                        let mut text = [0u16; 50];
+                        let length = unsafe { GetDlgItemTextW(found, IDYES.0, &mut text) } as usize;
+                        let _ = unsafe { PostMessageW(Some(found), WM_COMMAND, WPARAM(wanted.0 as _), LPARAM(0)) };
+                        return String::from_utf16_lossy(&text[..length]);
+                    }
+                    String::new()
+                });
+                let answer = named_message(HWND::default(), "Save it?", ["Send", "Look at it", "Cancel"]);
+                assert_eq!((answer, click.join().unwrap().as_str()), (wanted, first));
+            }
+        }
+    }
 }

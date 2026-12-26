@@ -1,2 +1,7 @@
 /target/
 /dist/
+/inbox/key.txt
+/inbox/received/
+/inbox/.wrangler/
+/inbox/.dev.vars
+/inbox/node_modules/

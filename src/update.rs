@@ -1,17 +1,20 @@
 //! Looks for a newer version on GitHub and downloads it. Only after a click, and it sends
 //! nothing about the user or the PC.
 
-use crate::install;
-use std::{ffi::c_void, fs, path::PathBuf};
+use crate::{
+    install,
+    web::{self, Server},
+};
+use std::{fs, path::PathBuf};
 use windows::{
     Data::Json::JsonObject,
-    Win32::{Networking::WinHttp::*, Security::Cryptography::*},
-    core::{HSTRING, PCWSTR, h, w},
+    Win32::Security::Cryptography::*,
+    core::{HSTRING, h},
 };
 
-const HOST: PCWSTR = w!("api.github.com");
+const HOST: &str = "api.github.com";
 const LATEST: &str = "/repos/YeahMah/WhyLag/releases/latest";
-const FILE_HOST: PCWSTR = w!("github.com");
+const FILE_HOST: &str = "github.com";
 const FILES: &str = "https://github.com/YeahMah/WhyLag/releases/download/";
 /// The program is about 1 MB. Anything much larger is not it.
 const LARGEST: usize = 50 << 20;
@@ -100,62 +103,9 @@ fn sha256(data: &[u8]) -> Option<String> {
     Some(hash.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-struct Handle(*mut c_void);
-
-impl Handle {
-    fn new(handle: *mut c_void) -> Option<Self> {
-        (!handle.is_null()).then_some(Self(handle))
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-
-/// Loads something over HTTPS. Windows checks the certificate, follows GitHub to where it
-/// keeps its files, and never goes on without encryption.
-fn get(host: PCWSTR, path: &str) -> Option<Vec<u8>> {
-    const HTTPS: u16 = 443;
-    let path = HSTRING::from(path);
-    unsafe {
-        let proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-        let session = Handle::new(WinHttpOpen(w!("WhyLag"), proxy, None, None, 0))?;
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000).ok()?;
-        let server = Handle::new(WinHttpConnect(session.0, host, HTTPS, 0))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            server.0,
-            w!("GET"),
-            &path,
-            None,
-            None,
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).ok()?;
-
-        let (mut status, mut size, mut index) = (0u32, 4u32, 0u32);
-        let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
-        let to = Some(&mut status as *mut u32 as _);
-        WinHttpQueryHeaders(request.0, what, None, to, &mut size, &mut index).ok()?;
-        if status != 200 {
-            return None;
-        }
-        let (mut all, mut part) = (Vec::new(), vec![0u8; 64 << 10]);
-        loop {
-            let mut read = 0;
-            WinHttpReadData(request.0, part.as_mut_ptr() as _, part.len() as u32, &mut read).ok()?;
-            if read == 0 {
-                return Some(all);
-            }
-            all.extend_from_slice(&part[..read as usize]);
-            if all.len() > LARGEST {
-                return None;
-            }
-        }
-    }
+fn get(host: &str, path: &str) -> Option<Vec<u8>> {
+    let (status, body) = web::ask(Server { host, port: None }, path, None, LARGEST)?;
+    (status == 200).then_some(body)
 }
 
 #[cfg(test)]

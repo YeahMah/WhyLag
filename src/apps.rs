@@ -178,6 +178,10 @@ pub fn show(name: &str) -> String {
     if name.eq_ignore_ascii_case("whylag.exe") {
         return "WhyLag?".into();
     }
+    // Its file only says "Microsoft Windows Operating System".
+    if name.eq_ignore_ascii_case("securityhealthsystray.exe") {
+        return "Windows Security".into();
+    }
     let plain = || name[..name.len() - 4].to_string();
     let Some(shared) = SHARED.get() else { return plain() };
     let mut known = shared.known.lock().unwrap();

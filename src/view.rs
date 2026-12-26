@@ -11,7 +11,7 @@ use whylag::{
     example,
     feedback::{self, Answer},
     games::{self, Session},
-    health::{Checkup, Kind, Place, State},
+    health::{Starter, Checkup, Kind, Place, State},
     install::version,
     lang::{self, tr},
     log::{self, Entry},
@@ -20,6 +20,7 @@ use whylag::{
     saved,
     settings::Settings,
     slow::{self, Finding},
+    send,
     update::Release,
 };
 use windows::{
@@ -100,6 +101,8 @@ pub enum Action {
     Folder,
     /// Saves one file to send to whoever improves WhyLag.
     Export,
+    /// Sends the same to the inbox, after asking.
+    Send,
     /// A group of settings.
     Group(u8),
     /// Freezes, programs or games in History.
@@ -305,6 +308,17 @@ pub enum Update {
     Failed(&'static str),
 }
 
+/// Whether an export was sent.
+pub enum Sending {
+    /// There is nowhere to send it.
+    Impossible,
+    Ready,
+    Now,
+    /// The number of the file in the inbox.
+    Sent(String),
+    Failed(&'static str),
+}
+
 const INSIDE: i32 = 16;
 /// How long a switch takes to slide.
 const SLIDE: Duration = Duration::from_millis(160);
@@ -323,6 +337,7 @@ mod icon {
     pub const FOLDER: &str = "\u{E8B7}";
     pub const DELETE: &str = "\u{E74D}";
     pub const EXPORT: &str = "\u{E74E}";
+    pub const SEND: &str = "\u{E724}";
     pub const POWER: &str = "\u{E7E8}";
     pub const GLOBE: &str = "\u{E774}";
     pub const PAUSE: &str = "\u{E769}";
@@ -474,6 +489,7 @@ pub struct View {
     /// The installed version that would be replaced.
     pub replaces: Option<String>,
     pub update: Update,
+    pub sending: Sending,
     #[cfg(test)]
     texts: Vec<String>,
 }
@@ -521,6 +537,7 @@ impl View {
             sliding: None,
             replaces: None,
             update: Update::Unknown,
+            sending: if send::possible() { Sending::Ready } else { Sending::Impossible },
             #[cfg(test)]
             texts: Vec::new(),
         }
@@ -1733,55 +1750,44 @@ impl View {
     }
 
     fn starters(&self, p: &mut Pen) {
-        /// More do not fit on small screens.
-        const MOST: usize = 9;
+        /// More do not fit on small screens. One less leaves room to say so.
+        const MOST: usize = 8;
         let Some(checkup) = &self.checkup else {
             return p.status(p.theme.bar, "Looking...");
         };
         let list = &checkup.starters;
-        let text = match list.iter().filter(|s| s.on).count() {
-            0 => "No program starts with Windows.",
-            _ => "These start with Windows. Fewer make the start faster.",
-        };
-        p.text(text, 14, false, p.theme.soft);
-        p.space(14);
-        if !list.is_empty() {
-            p.card(|p| {
-                p.space(8);
-                for (i, s) in list.iter().take(MOST).enumerate() {
-                    let size = p.px(18);
-                    let (left, top, line) = (p.at(EDGE + INSIDE), p.y, p.px(34));
-                    let end = p.end(EDGE + INSIDE);
-                    if s.switch.is_some() {
-                        let (height, action) = (p.px(24), Action::Starter(i as u8));
-                        let top = top + (line - height) / 2;
-                        let r = RECT { left: end - p.px(42), top, right: end, bottom: top + height };
-                        p.switch(r, self.knob(action), action, self.state(action));
-                    }
-                    let icon = RECT {
-                        left,
-                        top: top + (line - size) / 2,
-                        right: left + size,
-                        bottom: top + (line - size) / 2 + size,
-                    };
-                    p.program_icon(s.file.as_deref().unwrap_or("x.exe"), None, icon);
-                    let r = RECT {
-                        left: icon.right + p.px(12),
-                        top,
-                        right: end - p.px(56),
-                        bottom: top + line,
-                    };
-                    let name = s.file.as_deref().map_or(s.name.clone(), apps::show);
-                    let color = if s.on { p.theme.text } else { p.theme.soft };
-                    p.label(&name, r, 14, false, color, DT_LEFT);
-                    p.y += line;
-                }
-                p.space(8);
-            });
-            p.space(14);
+        if !list.iter().any(|s| s.on) {
+            p.text("No program starts with Windows.", 14, false, p.theme.soft);
+            p.space(12);
         }
-        if list.len() > MOST {
-            p.text(&format!("And {} more.", list.len() - MOST), 13, false, p.theme.soft);
+        let groups: [(&str, fn(&Starter) -> bool); 3] = [
+            ("Start with Windows", |s| s.on && s.switch.is_some()),
+            ("Turned off", |s| !s.on),
+            ("For all users, often drivers", |s| s.on && s.switch.is_none()),
+        ];
+        let most = if list.len() > MOST { MOST - 1 } else { MOST };
+        let mut room = most;
+        for (title, belongs) in groups {
+            // The number of each stays, because it says which switch was clicked.
+            let group: Vec<_> = list.iter().enumerate().filter(|(_, s)| belongs(s)).collect();
+            let shown = group.len().min(room);
+            if shown == 0 {
+                continue;
+            }
+            room -= shown;
+            p.text(&format!("{title}: {}", group.len()), 13, true, p.theme.text);
+            p.space(6);
+            p.card(|p| {
+                p.space(4);
+                for (i, starter) in &group[..shown] {
+                    self.starter(p, *i, starter);
+                }
+                p.space(4);
+            });
+            p.space(12);
+        }
+        if list.len() > most {
+            p.text(&format!("And {} more.", list.len() - most), 13, false, p.theme.soft);
             p.space(10);
         }
         self.button_row(p, &[("Open Windows Settings", Action::GoTo(Place::Startup))]);
@@ -1789,6 +1795,35 @@ impl View {
         let text = "Those without a switch, and apps from the Microsoft Store, can only be turned off \
                     there. Leave antivirus and drivers on.";
         p.text(text, 12, false, p.theme.soft);
+    }
+
+    fn starter(&self, p: &mut Pen, index: usize, s: &Starter) {
+        let size = p.px(18);
+        let (left, top, line) = (p.at(EDGE + INSIDE), p.y, p.px(32));
+        let end = p.end(EDGE + INSIDE);
+        if s.switch.is_some() {
+            let (height, action) = (p.px(24), Action::Starter(index as u8));
+            let top = top + (line - height) / 2;
+            let r = RECT { left: end - p.px(42), top, right: end, bottom: top + height };
+            p.switch(r, self.knob(action), action, self.state(action));
+        }
+        let icon = RECT {
+            left,
+            top: top + (line - size) / 2,
+            right: left + size,
+            bottom: top + (line - size) / 2 + size,
+        };
+        p.program_icon(s.file.as_deref().unwrap_or("x.exe"), None, icon);
+        let r = RECT {
+            left: icon.right + p.px(12),
+            top,
+            right: end - p.px(56),
+            bottom: top + line,
+        };
+        let name = s.file.as_deref().map_or(s.name.clone(), apps::show);
+        let color = if s.on { p.theme.text } else { p.theme.soft };
+        p.label(&name, r, 14, false, color, DT_LEFT);
+        p.y += line;
     }
 
     /// Asks whether the answer was right, to improve the next version.
@@ -2437,6 +2472,7 @@ impl View {
             p.divider();
             let about = "Freezes, reports, games and settings.";
             self.command(p, icon::FOLDER, "Your files", about, "Open", Action::Folder);
+            self.sending(p);
             p.divider();
             let about = "One file to send, to improve WhyLag?.";
             self.command(p, icon::EXPORT, "Export for testing", about, "Export", Action::Export);
@@ -2445,7 +2481,31 @@ impl View {
             self.command(p, icon::DELETE, "Clear history", about, "Clear", Action::ClearHistory);
         });
         p.space(12);
-        p.text("Everything stays on this PC.", 12, false, p.theme.soft);
+        let text = match self.sending {
+            Sending::Impossible => "Everything stays on this PC.",
+            _ => "Everything stays on this PC until you send it.",
+        };
+        p.text(text, 12, false, p.theme.soft);
+    }
+
+    fn sending(&self, p: &mut Pen) {
+        const NAME: &str = "Send to the developer";
+        let sent;
+        let (about, button) = match &self.sending {
+            Sending::Impossible => return,
+            Sending::Ready => ("Helps to improve WhyLag?. You can look at it first.", "Send"),
+            Sending::Now => ("Sending...", ""),
+            Sending::Sent(code) => {
+                sent = format!("Sent, thank you! Its number is {code}.");
+                (sent.as_str(), "")
+            }
+            Sending::Failed(why) => (*why, "Try again"),
+        };
+        p.divider();
+        if button.is_empty() {
+            return p.option(icon::SEND, NAME, about, 0, |_, _| {});
+        }
+        self.command(p, icon::SEND, NAME, about, button, Action::Send);
     }
 }
 
@@ -3741,7 +3801,7 @@ mod tests {
     use super::*;
     use whylag::{
         analyze::sudden_shutdown,
-        health::{Item, Starter, Switch},
+        health::{Item, Switch},
         heat::Heat,
         model::NetUse,
         update,
@@ -3821,6 +3881,12 @@ mod tests {
             about: about.into(),
             place,
         };
+        let starter = |name: &str, on, own: bool| Starter {
+            name: name.into(),
+            file: None,
+            on,
+            switch: own.then(Switch::default),
+        };
         v.checkup = Some(Checkup {
             items: vec![
                 item(
@@ -3831,13 +3897,19 @@ mod tests {
                     Some(Place::Storage),
                 ),
                 item(Kind::Restart, State::Good, "Restarted 3 days ago", "Now and then a restart is good.", None),
-                item(Kind::Startup, State::Good, "4 programs start with Windows", "See which ones under Startup.", None),
+                item(Kind::Startup, State::Good, "1 program starts with Windows", "And 3 more for all users, often drivers.", None),
                 item(Kind::Upgrade, State::Note, "Is an upgrade worth it?", "It needs 7 days of use to say. So far: 2.", None),
             ],
             starters: vec![
-                Starter { name: "Steam".into(), file: None, on: true, switch: Some(Switch::default()) },
-                Starter { name: "Windows Defender".into(), file: None, on: true, switch: None },
-                Starter { name: "chrome".into(), file: None, on: false, switch: Some(Switch::default()) },
+                // As many as fit, in all three groups.
+                starter("Steam", true, true),
+                starter("Windows Security", true, false),
+                starter("Windows Defender", true, false),
+                starter("video-export", true, false),
+                starter("chrome", false, true),
+                starter("my-game", false, true),
+                starter("chrome", false, true),
+                starter("video-export", false, true),
             ],
         });
         v
@@ -3911,6 +3983,12 @@ mod tests {
                 for (i, state) in states.into_iter().chain(failed).enumerate() {
                     v.update = state;
                     draw(&mut v, dpi, &name(&format!("update{i}")));
+                }
+                let states = [Sending::Impossible, Sending::Ready, Sending::Now, Sending::Sent("A7K2M9".into())];
+                v.group = 4;
+                for (i, state) in states.into_iter().chain(send::FAILURES.map(Sending::Failed)).enumerate() {
+                    v.sending = state;
+                    draw(&mut v, dpi, &name(&format!("send{i}")));
                 }
                 v.samples = last_minute(&all).to_vec();
                 v.report = Some(analyze(&v.samples));
@@ -3996,7 +4074,7 @@ mod tests {
                 let known = same.contains(&text.as_str()) || unit || version || words == 0;
                 // Sentences must have no English left, except names.
                 let shown = tr(text);
-                let inside = ["WhyLag", "GitHub", "NVIDIA", "GB", "SSD", "ms", "USB", "exe", "Esc", "0x116"];
+                let inside = ["WhyLag", "GitHub", "NVIDIA", "GB", "SSD", "ms", "USB", "exe", "Esc", "0x116", "A7K2M9"];
                 let names = inside.iter().chain(&same).chain(&["C"]);
                 let rest = names.fold(shown, |t, name| t.replace(name, ""));
                 !known && rest.contains(|c: char| c.is_ascii_alphabetic())

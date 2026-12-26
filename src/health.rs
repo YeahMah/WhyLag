@@ -137,9 +137,9 @@ impl Checkup {
             return false;
         }
         starter.on = on;
-        let count = self.starters.iter().filter(|s| s.on).count();
+        let new = startup(&self.starters);
         if let Some(item) = self.items.iter_mut().find(|i| i.kind == Kind::Startup) {
-            *item = startup(count);
+            *item = new;
         }
         true
     }
@@ -160,7 +160,7 @@ pub fn check() -> Checkup {
         });
     }
     items.extend(battery());
-    items.push(startup(starters.iter().filter(|s| s.on).count()));
+    items.push(startup(&starters));
     items.push(upgrade(&days::read(), memory(), on_hard_disk(system)));
     // What needs a look comes first.
     items.sort_by_key(|i| i.state != State::Look);
@@ -245,19 +245,27 @@ fn battery() -> Option<Item> {
     })
 }
 
-fn startup(count: usize) -> Item {
-    let (state, about) = match count {
-        9.. => (State::Look, "Turning some off makes the start faster."),
-        _ => (State::Good, "See which ones under Startup."),
+/// Counts what the user can turn off. The others are only mentioned, so that
+/// the number goes down with every program that is turned off.
+fn startup(starters: &[Starter]) -> Item {
+    let on = |own: bool| starters.iter().filter(|s| s.on && s.switch.is_some() == own).count();
+    let (count, others) = (on(true), on(false));
+    let state = if count > 0 && count + others >= 9 { State::Look } else { State::Good };
+    let about = match (state, count, others) {
+        (State::Look, ..) => "Turning some off makes the start faster.".into(),
+        (_, 0, 0) => "That keeps the start fast.".into(),
+        (_, _, 0) => "See which ones under Startup.".into(),
+        (_, _, 1) => "And 1 more for all users, often a driver.".into(),
+        (_, _, n) => format!("And {n} more for all users, often drivers."),
     };
     let title = match count {
+        0 if others > 0 => "None of your programs starts with Windows".into(),
         0 => "No program starts with Windows".into(),
         1 => "1 program starts with Windows".into(),
         n => format!("{n} programs start with Windows"),
     };
-    let about = if count == 0 { "That keeps the start fast." } else { about };
     let place = (state == State::Look).then_some(Place::Startup);
-    Item { kind: Kind::Startup, state, title, about: about.into(), place }
+    Item { kind: Kind::Startup, state, title, about, place }
 }
 
 fn memory() -> f64 {
@@ -402,10 +410,16 @@ fn starters() -> Vec<Starter> {
     }
     // What the user cannot change here is only worth showing while it is on.
     found.retain(|s| s.on || s.switch.is_some());
-    // Of two with the same name, the one that is on stays.
-    found.sort_by_key(|s| (s.name.to_lowercase(), !s.on));
-    found.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
-    found.sort_by_key(|s| !s.on);
+    in_order(found)
+}
+
+/// Sorted by name only, so that nothing changes its place in the list when it is
+/// turned off. Of two with the same name, the one that is on stays, but one for
+/// this user never stands for one for all users.
+fn in_order(mut found: Vec<Starter>) -> Vec<Starter> {
+    let same = |s: &Starter| (s.name.to_lowercase(), s.switch.is_none());
+    found.sort_by_key(|s| (same(s), !s.on));
+    found.dedup_by(|a, b| same(a) == same(b));
     found
 }
 
@@ -488,6 +502,46 @@ mod tests {
         let on = first();
         let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(&path)) };
         assert_eq!((off, on, first()), (Some(3), Some(2), None));
+    }
+
+    fn starter(name: &str, on: bool, own: bool) -> Starter {
+        Starter { name: name.into(), file: None, on, switch: own.then(Switch::default) }
+    }
+
+    #[test]
+    fn counts_what_the_user_can_turn_off() {
+        let say = |own_on: usize, own_off: usize, others: usize| {
+            let mut list = vec![starter("a", true, true); own_on];
+            list.extend(vec![starter("b", false, true); own_off]);
+            list.extend(vec![starter("c", true, false); others]);
+            let item = startup(&list);
+            (item.state, item.title, item.about)
+        };
+        // Five of the user and three for all users, then four are turned off.
+        assert_eq!(say(5, 0, 3).1, "5 programs start with Windows");
+        let (state, title, about) = say(1, 4, 3);
+        assert_eq!((state, title.as_str()), (State::Good, "1 program starts with Windows"));
+        assert_eq!(about, "And 3 more for all users, often drivers.");
+        assert_eq!(say(0, 5, 1).1, "None of your programs starts with Windows");
+        assert_eq!(say(0, 5, 0).1, "No program starts with Windows");
+        assert_eq!((say(6, 0, 3).0, say(0, 0, 12).0), (State::Look, State::Good));
+    }
+
+    #[test]
+    fn a_program_keeps_its_place_when_it_is_turned_off() {
+        let names = |edge: bool| {
+            let list = vec![
+                starter("Teams", true, true),
+                starter("edge", edge, true),
+                starter("Edge", true, false),
+                starter("Edge", false, true),
+                starter("Audio", true, false),
+            ];
+            in_order(list).into_iter().map(|s| (s.name.to_lowercase(), s.switch.is_some())).collect::<Vec<_>>()
+        };
+        assert_eq!(names(true), names(false));
+        let expected = [("audio", false), ("edge", true), ("edge", false), ("teams", true)];
+        assert_eq!(names(true), expected.map(|(n, own)| (n.to_string(), own)));
     }
 
     #[test]

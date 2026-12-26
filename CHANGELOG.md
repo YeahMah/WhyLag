@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.8
+
+- Checkup, Startup: programs are in groups now: those that start with Windows, those turned off, and
+  those for all users of the PC. Before, they were in one list and it was hard to tell them apart.
+- The checkup counts only programs that you can turn off yourself, so the number goes down when you
+  turn one off. Those for all users, often drivers, are mentioned below it.
+- A program that you turned off in Windows Settings shows up as soon as you come back to WhyLag?.
+- The icon of Windows Security has its real name in the list.
+- An export leaves out reports that were damaged when the PC went off.
+
 ## 1.7
 
 - Settings, General: "Check for updates" looks for a newer version on GitHub. "Update" downloads it,

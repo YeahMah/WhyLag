@@ -1,0 +1,18 @@
+# How Cloudflare runs the inbox. The key is not here: it is stored with
+# "wrangler secret put KEY".
+name = "whylag-inbox"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# "no" closes the inbox at once, for example during an attack.
+OPEN = "yes"
+
+[triggers]
+crons = ["17 3 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "whylag-inbox"
+# Filled in when the database is made.
+database_id = ""

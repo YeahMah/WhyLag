@@ -1,6 +1,6 @@
 //! Puts past freezes, their reports, games and a few facts about the PC into
-//! one text file that the user can send to whoever improves WhyLag. Nothing is
-//! sent from here. Folders of programs are left out, because they can contain
+//! one text that the user can save as a file, or send to whoever improves WhyLag.
+//! Nothing is sent from here. Folders of programs are left out, because they can contain
 //! the name of the user.
 
 use crate::{apps, days, feedback, games, install::version, log, saved};
@@ -27,7 +27,7 @@ pub fn save() -> std::io::Result<PathBuf> {
     );
     let folder = desktop().ok_or_else(|| std::io::Error::other("Windows did not say where the desktop is."))?;
     let path = folder.join(name);
-    fs::write(&path, text())?;
+    fs::write(&path, text(0))?;
     Ok(path)
 }
 
@@ -40,20 +40,24 @@ fn desktop() -> Option<PathBuf> {
     }
 }
 
-fn text() -> String {
+/// What is in the file, without anything from before this time.
+pub fn text(since: u64) -> String {
     let mut out = format!("WhyLag export 1\nversion\t{}\n", version());
     for (what, value) in pc() {
         let _ = writeln!(out, "{what}\t{value}");
     }
-    let entries = log::read();
+    let mut entries = log::read();
+    entries.retain(|e| e.time >= since);
     out += "\n== freezes: time, how, cause, program ==\n";
     out.extend(entries.iter().map(log::Entry::line));
     out += "\n== games: time, seconds, degrees, freezes, stutters, name ==\n";
-    out.extend(games::read().iter().map(games::Session::line));
+    out.extend(games::read().iter().filter(|s| s.time >= since).map(games::Session::line));
     out += "\n== answers: report, what the user said ==\n";
-    out += &feedback::lines(&feedback::read());
+    let mut answers = feedback::read();
+    answers.retain(|a| a.0 >= since);
+    out += &feedback::lines(&answers);
     out += "\n== days: day, seconds watched, memory full, cpu full, disk slow ==\n";
-    out.extend(days::read().iter().map(days::Day::line));
+    out.extend(days::read().iter().filter(|d| (d.day as u64 + 1) * 86400 > since).map(days::Day::line));
     out += "\n== names ==\n";
     let mut names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).filter(|n| !n.is_empty()).collect();
     names.sort_unstable();
@@ -61,12 +65,14 @@ fn text() -> String {
     for name in names {
         let _ = writeln!(out, "{name}\t{}", apps::show(name));
     }
-    for time in saved::list() {
-        if let Some(report) = saved::raw(time) {
+    for time in saved::list().into_iter().filter(|t| *t >= since) {
+        // A PC that went off while writing leaves a damaged one behind.
+        if let Some(report) = saved::raw(time).filter(|_| saved::load(time).is_some()) {
             let _ = write!(out, "\n== report {time} ==\n{report}");
         }
     }
-    out
+    // The name of a program can contain anything.
+    out.replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), " ")
 }
 
 /// What the PC is made of. No serial numbers and no names of people.
@@ -122,6 +128,20 @@ fn read(key: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_out_what_is_older() {
+        let all = text(u32::MAX as u64 * 86400);
+        let (_, sections) = all.split_once("\n\n").unwrap();
+        assert_eq!(sections.lines().filter(|l| l.starts_with("== ")).count(), 5);
+        assert!(sections.lines().all(|l| l.is_empty() || l.starts_with("== ")), "{sections}");
+
+        let since = log::now() - 86400;
+        let recent = text(since);
+        let reports = recent.lines().filter_map(|l| l.strip_prefix("== report ")?.strip_suffix(" ==")?.parse::<u64>().ok());
+        let expected = saved::list().into_iter().filter(|t| *t >= since && saved::load(*t).is_some());
+        assert_eq!(reports.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
 
     #[test]
     fn knows_the_pc_but_not_the_person() {

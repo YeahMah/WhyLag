@@ -51,6 +51,35 @@ Everything WhyLag? does, its limits, and how to build it. The short version is i
   administrator rights. It only notices when a busy processor runs well below its normal speed,
   which heat or saving power can cause.
 
+## The inbox
+
+This is not online yet, so WhyLag? has no button for it and sends nothing. It is made for a later
+version: a button in Settings that sends the last 30 days of an export, after it asked and you could
+look at it. Files are deleted after 90 days.
+
+`inbox/` is the other side of it, for Cloudflare Workers with a D1 database. Anyone can send to it, so it protects itself:
+
+- It takes only texts in the exact form of an export, up to 1 MB.
+- 5 files a day from one internet address, 200 a day from everyone, and 300 MB in all.
+- The same file twice is kept once.
+- Files with impossible numbers are marked and kept apart.
+- Reading and deleting need a key that is not in the program or in this repository.
+- It does not store internet addresses. To count, it keeps a hash that is another one each day.
+- `OPEN = "no"` in `wrangler.toml` closes it.
+
+A well-made fake can still get in, so one file alone proves nothing.
+
+```powershell
+cd inbox
+node --test                 # tests, without internet or an account
+node local.js               # runs it on this PC
+node get.js                 # downloads what is new to inbox/received
+node get.js delete A7K2M9   # deletes one file
+```
+
+To try the button with `local.js`, set `WHYLAG_INBOX_PORT` to `8787` and use `cargo run`.
+`HOST` in `src/send.rs` is the address of the real one.
+
 ## Install, update, remove
 
 It installs only for you, in `%LOCALAPPDATA%\Programs\WhyLag`, without administrator rights. To
@@ -82,6 +111,7 @@ the program from `dist` has to be attached to it.
 | `src/close.rs` | Asks a program to close, after a click |
 | `src/feedback.rs` | What the user said about the answers |
 | `src/export.rs` | One file with everything needed to improve the answers |
+| `src/send.rs`, `web.rs` | Sends an export to the inbox, not in use yet |
 | `src/lang.rs` | The Arabic texts. Files and exports stay in English |
 | `src/install.rs` | Installing, updating and removing |
 | `src/update.rs` | Looks for a newer version on GitHub and downloads it, after a click |

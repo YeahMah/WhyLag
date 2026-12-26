@@ -318,10 +318,9 @@ const FIXED: &[(&str, &str)] = &[
     ("More memory would help", "زيادة الذاكرة ستفيدك"),
     ("The processor is often at its limit", "المعالج يصل حده كثيرًا"),
     ("No upgrade needed", "لا تحتاج ترقية"),
-    (
-        "These start with Windows. Fewer make the start faster",
-        "هذه البرامج تبدأ مع ويندوز، وكلما قلت صار البدء أسرع",
-    ),
+    ("None of your programs starts with Windows", "لا يبدأ أي من برامجك مع ويندوز"),
+    ("And 1 more for all users, often a driver", "وأيضًا برنامج لكل المستخدمين، غالبًا تعريف"),
+    ("Windows Security", "أمان ويندوز"),
     ("Open Windows Settings", "افتح إعدادات ويندوز"),
     (
         "Those without a switch, and apps from the Microsoft Store, can only be turned off there. \
@@ -709,6 +708,28 @@ const FIXED: &[(&str, &str)] = &[
     ("Freezes, reports and games", "التجمدات والتقارير والألعاب"),
     ("Clear", "امسح"),
     ("Everything stays on this PC", "كل شيء يبقى على هذا الجهاز"),
+    ("Everything stays on this PC until you send it", "كل شيء يبقى على هذا الجهاز حتى ترسله أنت"),
+    ("Send to the developer", "إرسال للمطور"),
+    ("Helps to improve WhyLag?. You can look at it first", "يساعد في تحسين [WhyLag?]، ويمكنك رؤيته أولًا"),
+    ("Send", "أرسل"),
+    ("Sending...", "جارٍ الإرسال..."),
+    ("Not sent. Check your internet and try again", "لم يرسل. تأكد من الإنترنت ثم حاول مجددًا"),
+    ("You already sent several today. Try again tomorrow", "أرسلت عدة ملفات اليوم. حاول مجددًا غدًا"),
+    (
+        "Not sent. The inbox takes nothing right now, try again tomorrow",
+        "لم يرسل. الصندوق لا يستقبل الآن، حاول مجددًا غدًا",
+    ),
+    (
+        "Not sent. The inbox did not accept the file, export it instead",
+        "لم يرسل. لم يقبل الصندوق الملف، استخدم التصدير بدلًا من ذلك",
+    ),
+    ("Send the last 30 days to the developer of WhyLag?", "هل تريد إرسال آخر 30 يومًا إلى مطور [WhyLag?]؟"),
+    (
+        "Your name and folders are not in it. Only the developer can read it, and it is deleted after 90 days",
+        "ليس فيه اسمك ولا مجلداتك. لا يقرؤه إلا المطور، ويحذف بعد 90 يومًا",
+    ),
+    ("Look at it", "عرض الملف"),
+    ("Cancel", "إلغاء"),
     // Messages, notices and the menu next to the clock
     ("What just happened?", "ماذا حدث الآن؟"),
     ("Live readings", "القراءات الآن"),
@@ -749,6 +770,7 @@ const FIXED: &[(&str, &str)] = &[
 /// Texts with something in them that changes. The first that fits counts, so
 /// the more exact ones come first.
 const PATTERNS: &[(&str, &str)] = &[
+    ("Sent, thank you! Its number is {}", "تم الإرسال، شكرًا لك! رقم الملف [{0}]"),
     ("Another build of version {}. Your history and settings stay", "نسخة أخرى من الإصدار {0}. يبقى سجلك وإعداداتك"),
     // Times
     ("{}, {n} seconds earlier", "{0}، قبلها بـ {1:ثانية:ثانيتين:ثوان:ثانية}"),
@@ -811,6 +833,10 @@ const PATTERNS: &[(&str, &str)] = &[
     ("Free: {}", "المتاح: [{0}]"),
     ("Not restarted for {n} days", "لم يعد تشغيله منذ {0:يوم:يومين:أيام:يومًا}"),
     ("Restarted {n} days ago", "أعيد تشغيله قبل {0:يوم:يومين:أيام:يومًا}"),
+    ("And {n} more for all users, often drivers", "وأيضًا {0:برنامج:برنامجان:برامج:برنامجًا} لكل المستخدمين، غالبًا تعريفات"),
+    ("Start with Windows: {n}", "تبدأ مع ويندوز: {0}"),
+    ("Turned off: {n}", "متوقفة: {0}"),
+    ("For all users, often drivers: {n}", "لكل المستخدمين، غالبًا تعريفات: {0}"),
     ("{n} programs start with Windows", "يبدأ مع ويندوز {0:برنامج:برنامجان:برامج:برنامجًا}"),
     (
         "It needs {n} days of use to say. So far: {n}",
