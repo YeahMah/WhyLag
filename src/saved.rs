@@ -1,0 +1,221 @@
+//! Keeps the full answer for each past freeze, one small text file each, so it
+//! can be opened again from History.
+
+use crate::{
+    analyze::{Cause, Confidence, Report, Verdict},
+    log::folder,
+    model::{DiskUse, GpuUse, NetUse, Sample},
+};
+use std::{fmt::Write, fs, path::PathBuf};
+
+const FIRST_LINE: &str = "whylag report 1";
+/// The oldest are removed first. One is about 4 KB.
+const KEEP: usize = 100;
+
+fn reports() -> Option<PathBuf> {
+    let folder = folder()?.join("reports");
+    fs::create_dir_all(&folder).ok()?;
+    Some(folder)
+}
+
+/// When each saved freeze happened, oldest first.
+pub fn list() -> Vec<u64> {
+    let files = reports().and_then(|f| fs::read_dir(f).ok());
+    let mut times: Vec<u64> = files
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.ok()?.file_name().to_str()?.strip_suffix(".txt")?.parse().ok())
+        .collect();
+    times.sort_unstable();
+    times
+}
+
+pub fn save(time: u64, report: &Report, samples: &[Sample]) {
+    let Some(folder) = reports() else { return };
+    let _ = fs::write(folder.join(format!("{time}.txt")), to_text(report, samples));
+    let times = list();
+    for old in &times[..times.len().saturating_sub(KEEP)] {
+        remove(*old);
+    }
+}
+
+pub fn load(time: u64) -> Option<(Report, Vec<Sample>)> {
+    from_text(&fs::read_to_string(reports()?.join(format!("{time}.txt"))).ok()?)
+}
+
+pub fn clear() {
+    list().into_iter().for_each(remove);
+}
+
+fn remove(time: u64) {
+    if let Some(folder) = reports() {
+        let _ = fs::remove_file(folder.join(format!("{time}.txt")));
+    }
+}
+
+fn to_text(report: &Report, samples: &[Sample]) -> String {
+    let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+    let mut out = format!("{FIRST_LINE}\n");
+    let (kind, name) = match &report.verdict {
+        Verdict::Culprit(name, c) => (c.text(), name.as_str()),
+        Verdict::Froze(name) => ("Froze", name.as_str()),
+        Verdict::NotSure => ("Not sure", ""),
+    };
+    let _ = writeln!(out, "verdict\t{kind}\t{}", clean(name));
+    let _ = writeln!(out, "cause\t{}", report.cause.text());
+    let _ = writeln!(out, "closed\t{}", report.closed as u8);
+    let _ = writeln!(out, "lasted\t{:.1}", report.lasted);
+    if let Some(name) = &report.frozen {
+        let _ = writeln!(out, "frozen\t{}", clean(name));
+    }
+    for line in &report.details {
+        let _ = writeln!(out, "detail\t{}", clean(line));
+    }
+    if let Some(tip) = &report.tip {
+        let _ = writeln!(out, "tip\t{}", clean(tip));
+    }
+    // Only what the charts need. "-" stands for "not known".
+    let part = |v: Option<f64>| v.map_or("-".into(), |v| format!("{v:.1}"));
+    for s in samples {
+        let _ = writeln!(
+            out,
+            "sample\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}",
+            s.t,
+            s.dt,
+            s.cpu,
+            s.mem_percent(),
+            part(s.gpu.map(|g| g.busy)),
+            part(s.disk.as_ref().map(|d| d.busy)),
+            s.net.map_or("-".into(), |n| n.ms.map_or("none".into(), |ms| format!("{ms:.1}"))),
+            s.hung.is_some() as u8,
+        );
+    }
+    out
+}
+
+fn from_text(text: &str) -> Option<(Report, Vec<Sample>)> {
+    let mut lines = text.lines();
+    if lines.next()? != FIRST_LINE {
+        return None;
+    }
+    let mut report = Report {
+        verdict: Verdict::NotSure,
+        cause: Cause::Unknown,
+        details: Vec::new(),
+        tip: None,
+        closed: false,
+        lasted: 0.0,
+        frozen: None,
+    };
+    let mut samples = Vec::new();
+    for (key, rest) in lines.filter_map(|l| l.split_once('\t')) {
+        match key {
+            "verdict" => {
+                let (kind, name) = rest.split_once('\t')?;
+                report.verdict = match kind {
+                    "Froze" => Verdict::Froze(name.into()),
+                    "Not sure" => Verdict::NotSure,
+                    _ => Verdict::Culprit(name.into(), Confidence::from_text(kind)?),
+                };
+            }
+            "cause" => report.cause = Cause::from_text(rest)?,
+            "closed" => report.closed = rest == "1",
+            "lasted" => report.lasted = number(rest)?,
+            "frozen" => report.frozen = Some(rest.into()),
+            "detail" => report.details.push(rest.into()),
+            "tip" => report.tip = Some(rest.into()),
+            "sample" => samples.push(sample(rest)?),
+            _ => {} // from a newer version
+        }
+    }
+    Some((report, samples))
+}
+
+fn number(text: &str) -> Option<f64> {
+    text.parse().ok().filter(|v: &f64| v.is_finite())
+}
+
+fn sample(line: &str) -> Option<Sample> {
+    let parts: Vec<&str> = line.split('\t').collect();
+    let get = |i: usize| number(parts.get(i)?);
+    const TOTAL: u64 = 1 << 30;
+    Some(Sample {
+        t: get(0)?,
+        dt: get(1)?,
+        cpu: get(2)?,
+        mem_total: TOTAL,
+        mem_avail: (TOTAL as f64 * (1.0 - get(3)? / 100.0)) as u64,
+        gpu: get(4).map(|busy| GpuUse {
+            busy,
+            ..Default::default()
+        }),
+        disk: get(5).map(|busy| DiskUse {
+            busy,
+            ..Default::default()
+        }),
+        net: (*parts.get(6)? != "-").then(|| NetUse {
+            ms: get(6),
+            router_ok: None,
+        }),
+        hung: (*parts.get(7)? == "1").then(|| "".into()),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_survive_a_round_trip() {
+        let report = Report {
+            verdict: Verdict::Culprit("my game.exe".into(), Confidence::High),
+            cause: Cause::Cpu,
+            details: vec!["one\ttwo".into(), "three".into()],
+            tip: Some("Wait.".into()),
+            closed: true,
+            lasted: 8.0,
+            frozen: Some("other.exe".into()),
+        };
+        let full = Sample {
+            t: 12.5,
+            dt: 1.0,
+            cpu: 61.5,
+            mem_total: 1000,
+            mem_avail: 620,
+            gpu: Some(GpuUse {
+                busy: 87.0,
+                ..Default::default()
+            }),
+            net: Some(NetUse {
+                ms: None,
+                router_ok: None,
+            }),
+            hung: Some("other.exe".into()),
+            ..Default::default()
+        };
+        let empty = Sample {
+            t: 13.5,
+            dt: 1.0,
+            ..Default::default()
+        };
+        let (r, s) = from_text(&to_text(&report, &[full, empty])).unwrap();
+        assert_eq!(r.verdict, report.verdict);
+        assert_eq!((r.cause, r.closed, r.lasted), (Cause::Cpu, true, 8.0));
+        assert_eq!(r.details, ["one two", "three"]);
+        assert_eq!((r.tip, r.frozen), (report.tip, report.frozen));
+        assert_eq!((s[0].t, s[0].cpu, s[0].gpu_percent()), (12.5, 61.5, 87.0));
+        assert!((s[0].mem_percent() - 38.0).abs() < 0.1);
+        assert!(s[0].hung.is_some() && s[0].disk.is_none());
+        assert!(s[0].net.unwrap().ms.is_none());
+        assert!(s[1].hung.is_none() && s[1].gpu.is_none() && s[1].net.is_none());
+    }
+
+    #[test]
+    fn damaged_reports_are_ignored() {
+        assert!(from_text("").is_none());
+        assert!(from_text("something else\ncause\tCPU").is_none());
+        assert!(from_text(&format!("{FIRST_LINE}\nsample\t1\tx")).is_none());
+        assert!(from_text(&format!("{FIRST_LINE}\nsample\t1\tNaN\t3")).is_none());
+    }
+}

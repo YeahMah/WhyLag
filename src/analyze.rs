@@ -13,6 +13,22 @@ pub enum Confidence {
     High,
 }
 
+impl Confidence {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Low => "Low confidence",
+            Self::Medium => "Medium confidence",
+            Self::High => "High confidence",
+        }
+    }
+
+    pub fn from_text(text: &str) -> Option<Self> {
+        [Self::Low, Self::Medium, Self::High]
+            .into_iter()
+            .find(|c| c.text() == text)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     /// This program most likely caused it.
@@ -71,6 +87,22 @@ pub struct Report {
     pub tip: Option<String>,
     /// The frozen program closed during the freeze or right after it.
     pub closed: bool,
+    /// About how many seconds the freeze took. 0 when there was none.
+    pub lasted: f64,
+    /// The program that stopped responding, even if another one caused it.
+    pub frozen: Option<String>,
+}
+
+impl Report {
+    /// A small heading, the main answer, and a remark.
+    pub fn title(&self) -> (Option<&str>, &str, Option<&str>) {
+        match &self.verdict {
+            Verdict::Culprit(name, c) => (Some("Likely culprit"), name, Some(c.text())),
+            Verdict::Froze(name) if self.closed => (Some("Froze, then closed"), name, None),
+            Verdict::Froze(name) => (Some("Froze"), name, Some("Not sure why")),
+            Verdict::NotSure => (None, "Not sure", None),
+        }
+    }
 }
 
 /// Less history than this proves nothing.
@@ -81,7 +113,9 @@ const MIN_EPISODE: f64 = 2.5;
 pub const STALL: f64 = 3.0;
 /// Pressure that ended longer ago than this is weaker evidence.
 const RECENT: f64 = 20.0;
-/// Windows needs about 5 s to call a program hung, so look back further.
+/// Windows calls a program hung after it has not answered for this long.
+const HUNG_AFTER: f64 = 5.0;
+/// What caused it started before that, so look back further.
 const HUNG_LOOKBACK: f64 = 8.0;
 /// Closing this soon after a freeze has something to do with it.
 const CLOSED_AFTER: f64 = 10.0;
@@ -111,6 +145,8 @@ pub fn analyze(samples: &[Sample]) -> Report {
             cause: Cause::Unknown,
             tip: None,
             closed: false,
+            lasted: 0.0,
+            frozen: None,
             details: vec!["WhyLag just started and has not seen enough yet.".into()],
         };
     };
@@ -164,7 +200,8 @@ pub fn analyze(samples: &[Sample]) -> Report {
     if let (Some(name), Some(e)) = (&frozen, hung) {
         let then = if closed { " and then closed" } else { "" };
         details.push(format!(
-            "{name} stopped responding{then}{}.",
+            "{name} stopped responding for about {:.0} seconds{then}{}.",
+            duration(e) + HUNG_AFTER,
             ago(e, last.t)
         ));
     }
@@ -200,7 +237,11 @@ pub fn analyze(samples: &[Sample]) -> Report {
     let cause = findings.first().map_or(Cause::Unknown, |f| f.cause);
     let mut tip = findings.first().and_then(|f| f.tip.clone());
     if let (None, Some(name)) = (&tip, &frozen) {
-        tip = Some(if part_of_windows(name) {
+        // Another program in front says nothing about the one that froze.
+        let works_again = last.hung.is_none() && last.front.as_ref() == Some(name);
+        tip = Some(if works_again {
+            "It is working again. If this keeps happening, restart it or look for an update.".into()
+        } else if part_of_windows(name) {
             "Give it a minute. If it does not come back, restart the PC.".into()
         } else {
             format!("Give {name} a minute. If it stays frozen, close it in Task Manager.")
@@ -216,6 +257,12 @@ pub fn analyze(samples: &[Sample]) -> Report {
              they close. If you were still using it, open it again and see if it comes back."
         ));
     }
+    let lasted = match (hung, stall) {
+        (Some(e), _) => duration(e) + HUNG_AFTER,
+        (None, Some(e)) => e[0].dt,
+        (None, None) => 0.0,
+    };
+    let frozen_name = frozen.as_ref().map(|name| name.to_string());
     let verdict = match (culprit, frozen) {
         (Some((name, confidence)), _) => Verdict::Culprit(name, confidence),
         (None, Some(name)) => Verdict::Froze(name.to_string()),
@@ -227,7 +274,27 @@ pub fn analyze(samples: &[Sample]) -> Report {
         details,
         tip,
         closed,
+        lasted,
+        frozen: frozen_name,
     }
+}
+
+/// When something was frozen, as start and end times of the readings.
+pub fn frozen_times(samples: &[Sample]) -> Vec<(f64, f64)> {
+    let mut times: Vec<(f64, f64)> = Vec::new();
+    let mut was_hung = false;
+    for s in samples {
+        let hung = s.hung.is_some();
+        if hung && was_hung {
+            times.last_mut().unwrap().1 = s.t;
+        } else if hung {
+            times.push((s.t - s.dt - HUNG_AFTER, s.t));
+        } else if s.dt >= STALL {
+            times.push((s.t - s.dt, s.t));
+        }
+        was_hung = hung;
+    }
+    times
 }
 
 fn ram_full(s: &Sample) -> bool {
@@ -798,7 +865,7 @@ mod tests {
             let r = run(gone, "game.exe");
             assert_eq!(r.verdict, Verdict::Froze("game.exe".into()));
             assert!(r.closed);
-            assert!(r.details[0].starts_with("game.exe stopped responding and then closed, "));
+            assert!(r.details[0].starts_with("game.exe stopped responding for about 13 seconds and then closed, "));
             assert!(r.tip.unwrap().starts_with("Nothing, if you were closing"));
         }
         // Closed much later, or something else closed: not related.
@@ -806,6 +873,37 @@ mod tests {
             assert!(!r.closed);
             assert!(r.tip.unwrap().contains("Task Manager"));
         }
+    }
+
+    #[test]
+    fn does_not_say_wait_when_it_works_again() {
+        let tip = |front: &'static str| {
+            let r = analyze(&minute(|i, s| {
+                s.front = Some(if i < 50 { "game.exe" } else { front }.into());
+                if (40..45).contains(&i) {
+                    s.hung = Some("game.exe".into());
+                }
+            }));
+            r.tip.unwrap()
+        };
+        assert!(tip("game.exe").starts_with("It is working again"));
+        assert!(tip("other.exe").contains("a minute"));
+    }
+
+    #[test]
+    fn knows_when_and_how_long_it_froze() {
+        let minute = minute(|i, s| {
+            if (30..38).contains(&i) {
+                s.hung = Some("game.exe".into());
+            }
+            if i == 50 {
+                s.dt = 7.0;
+            }
+        });
+        let r = analyze(&minute);
+        assert_eq!((r.lasted, r.frozen.as_deref()), (13.0, Some("game.exe")));
+        assert_eq!(frozen_times(&minute), [(1025.0, 1038.0), (1050.0, 1057.0)]);
+        assert_eq!(frozen_times(&minute[..20]), []);
     }
 
     #[test]

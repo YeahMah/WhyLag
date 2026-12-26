@@ -17,6 +17,8 @@ pub struct Settings {
     pub net: bool,
     /// Write freezes to the history without being asked.
     pub auto: bool,
+    /// Show a small notice after a freeze.
+    pub notify: bool,
     /// CTRL, ALT and SHIFT added together.
     pub mods: u32,
     /// Windows key code.
@@ -28,6 +30,7 @@ impl Default for Settings {
         Self {
             net: false,
             auto: true,
+            notify: true,
             mods: CTRL | ALT,
             key: b'W' as u32,
         }
@@ -52,8 +55,8 @@ impl Settings {
 
     fn text(&self) -> String {
         format!(
-            "internet={}\nauto={}\nshortcut_mods={}\nshortcut_key={}\n",
-            self.net as u32, self.auto as u32, self.mods, self.key
+            "internet={}\nauto={}\nnotify={}\nshortcut_mods={}\nshortcut_key={}\n",
+            self.net as u32, self.auto as u32, self.notify as u32, self.mods, self.key
         )
     }
 
@@ -66,6 +69,7 @@ impl Settings {
             match name.trim() {
                 "internet" => s.net = value != 0,
                 "auto" => s.auto = value != 0,
+                "notify" => s.notify = value != 0,
                 "shortcut_mods" => s.mods = value,
                 "shortcut_key" => s.key = value,
                 _ => {}
@@ -169,6 +173,7 @@ mod tests {
         let s = Settings {
             net: true,
             auto: false,
+            notify: false,
             mods: CTRL | SHIFT,
             key: 0x79,
         };

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+- Every freeze keeps its full report. Click it in History to open it.
+- A small notice after a freeze, once you are out of the game. It can be turned off.
+- A dot on the icon when a freeze was noticed that you have not looked at.
+- Reports say how long the freeze took, and the charts show when it was.
+- Point at a chart to read any second.
+- Copy a report as text.
+- No longer suggests waiting for a program that already works again.
+
 ## 0.3.0
 
 - Notices when a program froze and then closed, and no longer suggests waiting for it.

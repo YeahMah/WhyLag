@@ -1,10 +1,11 @@
 //! Draws the window. Nothing here runs while the window is hidden.
 
 use whylag::{
-    analyze::{Confidence, Report, Verdict},
+    analyze::{Report, Verdict, frozen_times},
     log::{self, Entry},
     model::{Sample, Usage},
     sampler::HISTORY_SECS,
+    saved,
     settings::Settings,
 };
 use windows::{
@@ -13,7 +14,6 @@ use windows::{
         Graphics::Gdi::*,
         System::{
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-            SystemInformation::GetLocalTime,
             Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
         },
         UI::HiDpi::GetDpiForWindow,
@@ -38,8 +38,12 @@ pub enum Action {
     ToggleStartup,
     ToggleNet,
     ToggleAuto,
+    ToggleNotify,
     ChangeShortcut,
     ClearHistory,
+    /// Opens the saved report of the freeze at this time.
+    Open(u64),
+    Copy,
     Exit,
 }
 
@@ -52,6 +56,8 @@ struct Theme {
     bar: COLORREF,
     accent: COLORREF,
     hot: COLORREF,
+    /// Behind the bars while something was frozen.
+    mark: COLORREF,
 }
 
 const fn rgb(hex: u32) -> COLORREF {
@@ -67,6 +73,7 @@ const DARK: Theme = Theme {
     bar: rgb(0x71717A),
     accent: rgb(0xF59A1E),
     hot: rgb(0xF87171),
+    mark: rgb(0x4A3216),
 };
 const LIGHT: Theme = Theme {
     back: rgb(0xFFFFFF),
@@ -77,6 +84,7 @@ const LIGHT: Theme = Theme {
     bar: rgb(0xA1A1AA),
     accent: rgb(0xA85B00),
     hot: rgb(0xD92D20),
+    mark: rgb(0xFCE4C4),
 };
 
 const WIDTH: i32 = 460;
@@ -91,6 +99,8 @@ pub struct View {
     pub page: Page,
     pub samples: Vec<Sample>,
     pub entries: Vec<Entry>,
+    /// Which of them have a report that can be opened.
+    saved: Vec<u64>,
     pub settings: Settings,
     pub startup: bool,
     /// The shortcut works, so no other program has it.
@@ -100,9 +110,15 @@ pub struct View {
     report: Option<Report>,
     /// "This happened before" for the report.
     repeats: Option<String>,
-    time: String,
+    /// When the report was made, in seconds since 1970.
+    time: u64,
+    /// The report is on the clipboard.
+    pub copied: bool,
     dark: bool,
     buttons: Vec<(RECT, Action)>,
+    charts: Charts,
+    /// The second of the charts under the mouse.
+    cursor: Option<i32>,
     hover: Option<Action>,
     focus: Option<Action>,
 }
@@ -113,23 +129,33 @@ impl View {
             page: Page::Live,
             samples: Vec::new(),
             entries: Vec::new(),
+            saved: Vec::new(),
             settings,
             startup: false,
             shortcut_ok,
             capturing: false,
             report: None,
             repeats: None,
-            time: String::new(),
+            time: 0,
+            copied: false,
             dark: true,
             buttons: Vec::new(),
+            charts: Charts::default(),
+            cursor: None,
             hover: None,
             focus: None,
         }
     }
 
-    pub fn show_report(&mut self, report: Report, samples: Vec<Sample>, entries: &[Entry]) {
-        let t = unsafe { GetLocalTime() };
-        self.time = format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond);
+    pub fn load_history(&mut self) {
+        self.entries = log::read();
+        self.saved = saved::list();
+    }
+
+    pub fn show_report(&mut self, report: Report, samples: Vec<Sample>, time: u64) {
+        let entries = &log::read();
+        self.time = time;
+        self.copied = false;
         self.repeats = match &report.verdict {
             Verdict::Culprit(name, _) | Verdict::Froze(name) => {
                 let count = log::count(entries, name, log::now());
@@ -150,8 +176,57 @@ impl View {
     }
 
     /// True when the window has to be drawn again.
-    pub fn set_hover(&mut self, action: Option<Action>) -> bool {
-        std::mem::replace(&mut self.hover, action) != action
+    pub fn mouse_at(&mut self, at: Option<POINT>) -> bool {
+        let hover = at.and_then(|at| self.action_at(at));
+        let cursor = at.and_then(|at| self.charts.second_at(at));
+        let old = (self.hover, self.cursor);
+        (self.hover, self.cursor) = (hover, cursor);
+        old != (hover, cursor)
+    }
+
+    /// The report as plain text, to send to someone.
+    pub fn report_text(&self) -> Option<String> {
+        let report = self.report.as_ref()?;
+        let (label, headline, note) = report.title();
+        let mut lines = vec![format!(
+            "WhyLag {}, {}",
+            env!("CARGO_PKG_VERSION"),
+            moment(self.time)
+        )];
+        lines.push(label.map_or(headline.into(), |l| format!("{l}: {headline}")));
+        lines.extend(note.map(String::from));
+        lines.push(String::new());
+        lines.extend(report.details.iter().cloned());
+        if let Some(tip) = &report.tip {
+            lines.extend([String::new(), "What you can do:".into(), tip.clone()]);
+        }
+        lines.extend([String::new(), "Highest in the last minute:".into()]);
+        for row in self.rows() {
+            lines.push(format!("{}: {}", row.name, row.peak(&self.samples)));
+        }
+        Some(lines.join("\r\n"))
+    }
+
+    /// The charts that have something to show.
+    fn rows(&self) -> Vec<Row> {
+        let has = |f: fn(&Sample) -> bool| self.samples.iter().any(f);
+        let mut rows = vec![
+            Row::percent("CPU", |s| s.cpu),
+            Row::percent("Memory", Sample::mem_percent),
+        ];
+        if has(|s| s.gpu.is_some()) {
+            rows.push(Row::percent("Graphics", Sample::gpu_percent));
+        }
+        rows.push(Row::percent("Disk", Sample::disk_percent));
+        let live = matches!(self.page, Page::Live);
+        if (live && self.settings.net) || (!live && has(|s| s.net.is_some())) {
+            rows.push(Row {
+                name: "Internet",
+                value: net_level,
+                show: net_text,
+            });
+        }
+        rows
     }
 
     pub fn focused(&self) -> Option<Action> {
@@ -217,6 +292,7 @@ impl View {
             let bitmap = CreateCompatibleBitmap(screen, width, height);
             let old = SelectObject(dc, bitmap.into());
             let mut pen = Pen::new(dc, GetDpiForWindow(window), self.theme(), true);
+            pen.cursor = self.cursor;
             pen.fill(
                 RECT {
                     left: 0,
@@ -228,8 +304,9 @@ impl View {
             );
             self.layout(&mut pen);
             let buttons = std::mem::take(&mut pen.buttons);
+            let charts = std::mem::take(&mut pen.charts);
             drop(pen);
-            self.buttons = buttons;
+            (self.buttons, self.charts) = (buttons, charts);
             let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
@@ -291,86 +368,43 @@ impl View {
         let now = samples.last();
         let top = |list: fn(&Sample) -> &Vec<Usage>| now.and_then(|s| list(s).first());
         let gb = |bytes: f64| bytes / (1u64 << 30) as f64;
-        let percent =
-            |v: fn(&Sample) -> f64| now.map_or(String::new(), |s| format!("{:.0}%", v(s)));
-
-        p.chart("CPU", samples, |s| s.cpu, percent(|s| s.cpu));
-        p.most(top(|s| &s.top_cpu).map(|u| format!("{}, {:.0}%", u.name, u.value)));
-        p.chart(
-            "Memory",
-            samples,
-            Sample::mem_percent,
-            percent(Sample::mem_percent),
-        );
-        p.most(top(|s| &s.top_ram).map(|u| format!("{}, {:.1} GB", u.name, gb(u.value))));
-        if samples.iter().any(|s| s.gpu.is_some()) {
-            p.chart(
-                "Graphics",
-                samples,
-                Sample::gpu_percent,
-                percent(Sample::gpu_percent),
-            );
-            p.most(
-                top(|s| &s.top_gpu)
+        for row in self.rows() {
+            p.chart(&row, samples, now.map_or(String::new(), row.show), false);
+            p.most(match row.name {
+                "CPU" => top(|s| &s.top_cpu).map(|u| format!("{}, {:.0}%", u.name, u.value)),
+                "Memory" => {
+                    top(|s| &s.top_ram).map(|u| format!("{}, {:.1} GB", u.name, gb(u.value)))
+                }
+                "Graphics" => top(|s| &s.top_gpu)
                     .filter(|u| u.value >= 1.0)
                     .map(|u| format!("{}, {:.0}%", u.name, u.value)),
-            );
-        }
-        p.chart(
-            "Disk",
-            samples,
-            Sample::disk_percent,
-            percent(Sample::disk_percent),
-        );
-        p.most(
-            top(|s| &s.top_io)
-                .filter(|u| u.value >= 1e5)
-                .map(|u| format!("{}, {:.1} MB/s", u.name, u.value / 1e6)),
-        );
-        if self.settings.net {
-            p.chart("Internet", samples, net_level, net_text(now));
-            p.space(4);
+                "Disk" => top(|s| &s.top_io)
+                    .filter(|u| u.value >= 1e5)
+                    .map(|u| format!("{}, {:.1} MB/s", u.name, u.value / 1e6)),
+                _ => {
+                    p.space(4);
+                    continue;
+                }
+            });
         }
         p.space(2);
-        p.text(
-            "You can close this window. WhyLag keeps watching.",
-            12,
-            false,
-            p.theme.soft,
-        );
+        let text = "You can close this window. WhyLag keeps watching.";
+        p.under_charts(text, samples, log::now());
     }
 
     fn report(&self, p: &mut Pen) {
         let Some(report) = &self.report else { return };
         let samples = &self.samples;
-        let (label, headline, note) = match &report.verdict {
-            Verdict::Culprit(name, c) => (
-                Some("Likely culprit"),
-                name.as_str(),
-                Some(match c {
-                    Confidence::High => "High confidence",
-                    Confidence::Medium => "Medium confidence",
-                    Confidence::Low => "Low confidence",
-                }),
-            ),
-            Verdict::Froze(name) if report.closed => {
-                (Some("Froze, then closed"), name.as_str(), None)
-            }
-            Verdict::Froze(name) => (Some("Froze"), name.as_str(), Some("Not sure why")),
-            Verdict::NotSure => (None, "Not sure", None),
-        };
+        let (label, headline, note) = report.title();
         if let Some(label) = label {
             p.text(label, 13, true, p.theme.accent);
             p.space(2);
         }
         p.text(headline, 26, true, p.theme.text);
-        if let Some(note) = note {
+        let remarks: Vec<&str> = note.into_iter().chain(self.repeats.as_deref()).collect();
+        if !remarks.is_empty() {
             p.space(2);
-            let repeats = self
-                .repeats
-                .as_ref()
-                .map_or(String::new(), |r| format!(". {r}"));
-            p.text(&format!("{note}{repeats}"), 13, false, p.theme.soft);
+            p.text(&remarks.join(". "), 13, false, p.theme.soft);
         }
         p.space(14);
         for line in &report.details {
@@ -387,49 +421,19 @@ impl View {
         p.space(14);
         p.line();
         p.space(18);
-        let peak = |v: fn(&Sample) -> f64| {
-            format!("peak {:.0}%", samples.iter().map(v).fold(0.0, f64::max))
-        };
-        p.chart("CPU", samples, |s| s.cpu, peak(|s| s.cpu));
-        p.chart(
-            "Memory",
-            samples,
-            Sample::mem_percent,
-            peak(Sample::mem_percent),
-        );
-        if samples.iter().any(|s| s.gpu.is_some()) {
-            p.chart(
-                "Graphics",
-                samples,
-                Sample::gpu_percent,
-                peak(Sample::gpu_percent),
-            );
-        }
-        p.chart(
-            "Disk",
-            samples,
-            Sample::disk_percent,
-            peak(Sample::disk_percent),
-        );
-        if samples.iter().any(|s| s.net.is_some()) {
-            let nets = || samples.iter().filter_map(|s| s.net);
-            let text = if nets().any(|n| n.ms.is_none()) {
-                "dropped".into()
-            } else {
-                format!(
-                    "peak {:.0} ms",
-                    nets().filter_map(|n| n.ms).fold(0.0, f64::max)
-                )
-            };
-            p.chart("Internet", samples, net_level, text);
+        for row in self.rows() {
+            let peak = row.peak(samples);
+            p.chart(&row, samples, peak, true);
         }
         p.space(2);
-        p.text(
-            &format!("The minute before {}.", self.time),
-            12,
-            false,
-            p.theme.soft,
-        );
+        let mut text = format!("The minute before {}.", moment(self.time));
+        if !frozen_times(samples).is_empty() {
+            text += " Colored: frozen.";
+        }
+        p.under_charts(&text, samples, self.time);
+        p.space(14);
+        let text = if self.copied { "Copied" } else { "Copy report" };
+        p.button(text, Action::Copy, self.state(Action::Copy));
     }
 
     fn history(&self, p: &mut Pen) {
@@ -451,7 +455,9 @@ impl View {
                 &e.name
             };
             let how = if e.auto { ", noticed by WhyLag" } else { "" };
-            p.entry(name, &format!("{}{how}", e.cause.text()), &when(e.time));
+            let open = Action::Open(e.time);
+            let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
+            p.entry(name, &format!("{}{how}", e.cause.text()), &when(e.time), open);
         }
         if !self.entries.is_empty() {
             p.space(8);
@@ -459,7 +465,12 @@ impl View {
             p.button("Clear history", action, self.state(action));
             p.space(12);
         }
-        p.text("This list is only on this PC.", 12, false, p.theme.soft);
+        let text = if self.saved.is_empty() {
+            "This list is only on this PC."
+        } else {
+            "Click a freeze to see its report. This list is only on this PC."
+        };
+        p.text(text, 12, false, p.theme.soft);
     }
 
     fn settings(&self, p: &mut Pen) {
@@ -492,6 +503,12 @@ impl View {
             "Adds them to History without interrupting you.",
             self.settings.auto,
             Action::ToggleAuto,
+        );
+        toggle(
+            "Tell me after a freeze",
+            "Shows a small notice once you are out of the game. Needs the setting above.",
+            self.settings.notify,
+            Action::ToggleNotify,
         );
         let shortcut = self.settings.shortcut();
         let (about, value) = if self.capturing {
@@ -531,15 +548,94 @@ fn net_level(s: &Sample) -> f64 {
         .map_or(0.0, |n| n.ms.map_or(100.0, |ms| (ms / 3.0).min(100.0)))
 }
 
-fn net_text(now: Option<&Sample>) -> String {
-    match now.and_then(|s| s.net) {
+fn net_text(s: &Sample) -> String {
+    match s.net {
         None => "waiting".into(),
         Some(n) => n.ms.map_or("no answer".into(), |ms| format!("{ms:.0} ms")),
     }
 }
 
+/// One chart.
+struct Row {
+    name: &'static str,
+    /// Bar height, 0-100.
+    value: fn(&Sample) -> f64,
+    show: fn(&Sample) -> String,
+}
+
+impl Row {
+    fn percent(name: &'static str, value: fn(&Sample) -> f64) -> Self {
+        let show: fn(&Sample) -> String = match name {
+            "CPU" => |s| format!("{:.0}%", s.cpu),
+            "Memory" => |s| format!("{:.0}%", s.mem_percent()),
+            "Graphics" => |s| format!("{:.0}%", s.gpu_percent()),
+            _ => |s| format!("{:.0}%", s.disk_percent()),
+        };
+        Self { name, value, show }
+    }
+
+    fn highest<'a>(&self, samples: &'a [Sample]) -> Option<&'a Sample> {
+        samples
+            .iter()
+            .max_by(|a, b| (self.value)(a).total_cmp(&(self.value)(b)))
+    }
+
+    fn peak(&self, samples: &[Sample]) -> String {
+        match self.highest(samples) {
+            Some(s) if s.net.is_some_and(|n| n.ms.is_none()) && self.name == "Internet" => {
+                "dropped".into()
+            }
+            Some(s) => format!("peak {}", (self.show)(s)),
+            None => String::new(),
+        }
+    }
+}
+
+/// Where the charts are in the window.
+#[derive(Default)]
+struct Charts {
+    area: RECT,
+    /// Width of one second.
+    step: i32,
+}
+
+impl Charts {
+    /// Which second is at this point, 0 for the oldest.
+    fn second_at(&self, at: POINT) -> Option<i32> {
+        let a = &self.area;
+        let inside = (a.left..a.right).contains(&at.x) && (a.top..a.bottom).contains(&at.y);
+        (inside && self.step > 0).then(|| (at.x - a.left) / self.step)
+    }
+}
+
+const SECONDS: i32 = HISTORY_SECS as i32;
+
+/// The seconds of a chart that lie between two times.
+fn seconds(samples: &[Sample], from: f64, to: f64) -> std::ops::Range<i32> {
+    let now = samples.last().map_or(0.0, |s| s.t);
+    let end = (SECONDS - (now - to).round() as i32).min(SECONDS);
+    (end - ((to - from).round() as i32).max(1)).max(0)..end
+}
+
+/// The reading shown at one second of a chart.
+fn reading(samples: &[Sample], second: i32) -> Option<&Sample> {
+    samples
+        .iter()
+        .rfind(|s| seconds(samples, s.t - s.dt, s.t).contains(&second))
+}
+
 /// Local date and time, such as "Dec 26, 04:15".
 fn when(unix: u64) -> String {
+    let (month, t) = local(unix);
+    format!("{month} {}, {:02}:{:02}", t.wDay, t.wHour, t.wMinute)
+}
+
+/// The same with seconds.
+fn moment(unix: u64) -> String {
+    format!("{}:{:02}", when(unix), local(unix).1.wSecond)
+}
+
+fn local(unix: u64) -> (&'static str, SYSTEMTIME) {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -558,7 +654,7 @@ fn when(unix: u64) -> String {
     let month = MONTHS
         .get((t.wMonth as usize).wrapping_sub(1))
         .unwrap_or(&"");
-    format!("{month} {}, {:02}:{:02}", t.wDay, t.wHour, t.wMinute)
+    (month, t)
 }
 
 /// Draws from top to bottom, or only measures when `draw` is false.
@@ -571,6 +667,8 @@ struct Pen {
     fonts: Vec<(i32, bool, HFONT)>,
     original: Option<HGDIOBJ>,
     buttons: Vec<(RECT, Action)>,
+    charts: Charts,
+    cursor: Option<i32>,
 }
 
 impl Pen {
@@ -585,6 +683,8 @@ impl Pen {
             fonts: Vec::new(),
             original: None,
             buttons: Vec::new(),
+            charts: Charts::default(),
+            cursor: None,
         }
     }
 
@@ -828,11 +928,33 @@ impl Pen {
         self.space(16);
     }
 
-    /// One past freeze.
-    fn entry(&mut self, name: &str, cause: &str, when: &str) {
+    /// One past freeze. With a report, a click opens it.
+    fn entry(
+        &mut self,
+        name: &str,
+        cause: &str,
+        when: &str,
+        open: Option<(Action, (bool, bool))>,
+    ) {
         let (left, right) = (self.px(PAD), self.px(WIDTH - PAD));
         let middle = right - self.px(110);
         let (top, half) = (self.y, self.px(20));
+        if let Some((action, (hover, focus))) = open {
+            let m = self.px(10);
+            let r = RECT {
+                left: left - m,
+                top: top - self.px(4),
+                right: right + m,
+                bottom: top + half * 2 + self.px(3),
+            };
+            if hover {
+                self.fill(r, self.theme.line);
+            }
+            if focus {
+                self.outline(r);
+            }
+            self.buttons.push((r, action));
+        }
         let first = RECT {
             left,
             top,
@@ -894,8 +1016,30 @@ impl Pen {
         self.space(10);
     }
 
-    /// One row: name, a bar per second for the last minute, and a number.
-    fn chart(&mut self, name: &str, samples: &[Sample], value: fn(&Sample) -> f64, text: String) {
+    /// One line under the charts, or the time under the mouse.
+    fn under_charts(&mut self, text: &str, samples: &[Sample], end: u64) {
+        let r = RECT {
+            left: self.px(PAD),
+            top: self.y,
+            right: self.px(WIDTH - PAD),
+            bottom: self.y + self.px(18),
+        };
+        let picked = self.cursor.and_then(|c| reading(samples, c));
+        let text = match (picked, samples.last()) {
+            (Some(s), Some(last)) => {
+                let before = (last.t - s.t).round().max(0.0) as u64;
+                let time = moment(end.saturating_sub(before));
+                format!("{time}, {before} seconds earlier")
+            }
+            _ => text.into(),
+        };
+        self.label(&text, r, 12, false, self.theme.soft, DT_LEFT);
+        self.y = r.bottom;
+    }
+
+    /// One row: name, a bar per second for the last minute, and a number. The
+    /// number is `text`, or the reading under the mouse.
+    fn chart(&mut self, row: &Row, samples: &[Sample], text: String, peak: bool) {
         let height = self.px(28);
         let (top, bottom) = (self.y, self.y + height);
         if self.draw {
@@ -906,17 +1050,19 @@ impl Pen {
                 right: self.px(PAD + 64),
                 bottom,
             };
-            self.label(name, r, 13, false, self.theme.text, DT_LEFT);
-            // "Now" on the live page, the peak of the minute in a report.
-            let shown = match text.starts_with("peak") || text == "dropped" {
-                true => samples.iter().map(value).fold(0.0, f64::max),
-                false => samples.last().map_or(0.0, value),
+            self.label(row.name, r, 13, false, self.theme.text, DT_LEFT);
+            let picked = self.cursor.and_then(|c| reading(samples, c));
+            let shown = match (picked, peak) {
+                (Some(s), _) => Some(s),
+                (None, true) => row.highest(samples),
+                (None, false) => samples.last(),
             };
-            let color = if shown >= HOT {
-                self.theme.hot
-            } else {
-                self.theme.soft
+            let color = match shown {
+                Some(s) if (row.value)(s) >= HOT => self.theme.hot,
+                _ if picked.is_some() => self.theme.text,
+                _ => self.theme.soft,
             };
+            let text = picked.map_or(text, row.show);
             let r = RECT {
                 left: right - self.px(76),
                 top,
@@ -926,45 +1072,54 @@ impl Pen {
             self.label(&text, r, 13, false, color, DT_RIGHT);
 
             // Whole pixels per second keep all bars the same width.
-            let slots = HISTORY_SECS as i32;
             let left = self.px(PAD + 68);
-            let step = (right - self.px(84) - left) / slots;
+            let step = (right - self.px(84) - left) / SECONDS;
             let gap = (step / 4).max(1);
-            let now = samples.last().map_or(0.0, |s| s.t);
             let base = bottom - self.px(4);
             let full = height - self.px(8);
-            self.fill(
-                RECT {
-                    left,
-                    top: base,
-                    right: left + step * slots - gap,
-                    bottom: base + 1,
-                },
-                self.theme.line,
-            );
+            let from_to = |r: std::ops::Range<i32>, top| RECT {
+                left: left + r.start * step,
+                top,
+                right: left + r.end * step - gap,
+                bottom: base,
+            };
+            for (from, to) in frozen_times(samples) {
+                let range = seconds(samples, from, to);
+                if !range.is_empty() {
+                    self.fill(from_to(range, base - full), self.theme.mark);
+                }
+            }
+            if picked.is_some()
+                && let Some(c) = self.cursor
+            {
+                self.fill(from_to(c..c + 1, base - full), self.theme.hover);
+            }
+            let line = RECT {
+                bottom: base + 1,
+                ..from_to(0..SECONDS, base)
+            };
+            self.fill(line, self.theme.line);
             for s in samples {
-                let end = slots - (now - s.t).round() as i32;
                 // A stalled reading covers several seconds, so draw all of them.
-                for slot in (end - (s.dt.round() as i32).max(1)).max(0)..end {
-                    let v = value(s).clamp(0.0, 100.0);
+                for second in seconds(samples, s.t - s.dt, s.t) {
+                    let v = (row.value)(s).clamp(0.0, 100.0);
                     let h = ((v / 100.0 * full as f64).round() as i32).max(1);
-                    let x = left + slot * step;
                     let color = if v >= HOT {
                         self.theme.hot
+                    } else if picked.is_some() && self.cursor == Some(second) {
+                        self.theme.text
                     } else {
                         self.theme.bar
                     };
-                    self.fill(
-                        RECT {
-                            left: x,
-                            top: base - h,
-                            right: x + step - gap,
-                            bottom: base,
-                        },
-                        color,
-                    );
+                    self.fill(from_to(second..second + 1, base - h), color);
                 }
             }
+            let area = &mut self.charts.area;
+            if self.charts.step == 0 {
+                (area.left, area.top) = (left, top);
+            }
+            (area.right, area.bottom) = (left + step * SECONDS, bottom);
+            self.charts.step = step;
         }
         self.y = bottom;
         self.space(8);

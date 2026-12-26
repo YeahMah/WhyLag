@@ -1,4 +1,5 @@
-//! Harmless, short load for testing: stress cpu|disk|hang|hang-plain [seconds]
+//! Harmless, short load for testing: stress cpu|disk|hang|hang-plain|hang-back [seconds]
+//! hang-back answers again for 8 seconds after the freeze.
 use std::{
     fs,
     io::Write,
@@ -49,7 +50,7 @@ fn main() {
             }
             let _ = fs::remove_file(path);
         }
-        "hang" | "hang-plain" => unsafe {
+        "hang" | "hang-plain" | "hang-back" => unsafe {
             if kind == "hang-plain" {
                 DisableProcessWindowsGhosting();
             } // no stand-in window
@@ -79,7 +80,14 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             std::thread::sleep(end - Instant::now());
+            let back = Instant::now() + Duration::from_secs(8);
+            while kind == "hang-back" && Instant::now() < back {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         },
-        _ => eprintln!("stress cpu|disk|hang|hang-plain [seconds]"),
+        _ => eprintln!("stress cpu|disk|hang|hang-plain|hang-back [seconds]"),
     }
 }

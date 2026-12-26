@@ -17,13 +17,13 @@ use whylag::{
     log::{self, Entry},
     model::Sample,
     net::Net,
-    sampler,
+    sampler, saved,
     settings::{self, Settings},
 };
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+            ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
         },
         Graphics::{
             Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
@@ -32,7 +32,12 @@ use windows::{
                 MonitorFromWindow, ScreenToClient,
             },
         },
-        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            LibraryLoader::GetModuleHandleW,
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Threading::CreateMutexW,
+        },
         UI::{
             HiDpi::{
                 AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -44,8 +49,10 @@ use windows::{
                 VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
             },
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-                Shell_NotifyIconW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
+                NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+                NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP,
+                SHQueryUserNotificationState, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -59,18 +66,28 @@ const HOTKEY: i32 = 1;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Sent by a second copy of WhyLag to the one already running.
 const WM_SHOW_AGAIN: u32 = WM_APP + 2;
+/// The sampler noticed a freeze: whether to tell the user, and its time.
+const WM_FROZE: u32 = WM_APP + 3;
 const MENU_SHOW: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_LIVE: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Runs only while the live readings are on screen.
 const LIVE_TIMER: usize = 1;
+/// Runs only while a notice waits for the user to leave the game.
+const NOTICE_TIMER: usize = 2;
 
 struct App {
     history: sampler::History,
     view: View,
     net: Net,
     auto: Arc<AtomicBool>,
+    /// A freeze was noticed that the user has not looked at yet.
+    unseen: bool,
+    /// Freezes the user was not told about yet: the time of the last, and how many.
+    waiting: Option<(u64, u32)>,
+    /// The freeze in the notice on screen.
+    told: Option<u64>,
     taskbar_created: u32,
 }
 
@@ -129,9 +146,16 @@ fn main() -> windows::core::Result<()> {
         let net = Net::start(choices.net);
         let auto = Arc::new(AtomicBool::new(choices.auto));
         let notice = auto.clone();
+        let target = window.0 as isize;
         let history = sampler::start(net.clone(), move |samples| {
             if notice.load(Ordering::Relaxed) {
-                log::add(Entry::new(&analyze(samples), true));
+                let report = analyze(samples);
+                if let Some(time) = log::add(Entry::new(&report, true), &report, samples) {
+                    // A program that froze while closing is nothing to worry about.
+                    let tell = report.lasted > 0.0 && !report.closed;
+                    let (tell, time) = (WPARAM(tell as usize), LPARAM(time as isize));
+                    let _ = PostMessageW(Some(HWND(target as _)), WM_FROZE, tell, time);
+                }
             }
         });
         let app = App {
@@ -139,10 +163,13 @@ fn main() -> windows::core::Result<()> {
             view: View::new(choices, shortcut_ok),
             net,
             auto,
+            unseen: false,
+            waiting: None,
+            told: None,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
-        tray(window, true);
+        tray(window, NIM_ADD);
         if !std::env::args().any(|a| a == settings::QUIET) {
             open(window, Page::Live);
         }
@@ -175,11 +202,14 @@ fn open(window: HWND, page: Page) {
         app.view.page = page;
         match page {
             Page::Live => app.view.samples = app.samples(),
-            Page::History => app.view.entries = log::read(),
+            Page::History => app.view.load_history(),
             Page::Settings => app.view.startup = settings::starts_with_windows(),
             Page::Report => {}
         }
     });
+    if page == Page::History {
+        seen(window);
+    }
     present(window);
     if page == Page::Live {
         unsafe { SetTimer(Some(window), LIVE_TIMER, 1000, None) };
@@ -195,10 +225,136 @@ fn investigate(window: HWND) {
     with_app(|app| {
         let samples = app.samples();
         let report = analyze(&samples);
-        log::add(Entry::new(&report, false));
-        app.view.show_report(report, samples, &log::read());
+        let entry = Entry::new(&report, false);
+        let time = entry.time;
+        log::add(entry, &report, &samples);
+        app.view.show_report(report, samples, time);
     });
+    seen(window);
     present(window);
+}
+
+/// Shows the saved report of an earlier freeze.
+fn open_saved(window: HWND, time: u64) {
+    let Some((report, samples)) = saved::load(time) else {
+        return open(window, Page::History);
+    };
+    stop_live(window);
+    stop_capture(window);
+    with_app(|app| app.view.show_report(report, samples, time));
+    seen(window);
+    present(window);
+}
+
+/// The user looked, so the dot and the waiting notice can go.
+fn seen(window: HWND) {
+    stop_notice(window);
+    let had_dot = with_app(|app| {
+        app.waiting = None;
+        std::mem::take(&mut app.unseen)
+    });
+    if had_dot == Some(true) {
+        tray(window, NIM_MODIFY);
+    }
+}
+
+/// The sampler noticed a freeze by itself and it is over.
+fn froze(window: HWND, tell: bool, time: u64) {
+    let visible = unsafe { IsWindowVisible(window) }.as_bool();
+    let (looking, waiting) = with_app(|app| {
+        let looking = visible && app.view.page == Page::History;
+        if looking {
+            app.view.load_history();
+        } else {
+            app.unseen = true;
+            if tell && app.view.settings.notify {
+                app.waiting = Some((time, app.waiting.map_or(1, |w| w.1 + 1)));
+            }
+        }
+        (looking, app.waiting.is_some())
+    })
+    .unwrap_or_default();
+    if looking {
+        fit(window);
+        redraw(window);
+    } else {
+        tray(window, NIM_MODIFY);
+    }
+    if waiting {
+        unsafe { SetTimer(Some(window), NOTICE_TIMER, 3000, None) };
+    }
+}
+
+/// Shows the waiting notice, but never over a game or a full screen program.
+fn try_notice(window: HWND) {
+    let state = unsafe { SHQueryUserNotificationState() };
+    if !state.is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS || s == QUNS_APP) {
+        return;
+    }
+    stop_notice(window);
+    let Some((time, count)) = with_app(|app| app.waiting.take()).flatten() else {
+        return;
+    };
+    let Some((report, _)) = saved::load(time) else {
+        return;
+    };
+    let name = report.frozen.as_deref().unwrap_or("The PC");
+    let title = format!("{name} froze for about {:.0} seconds", report.lasted);
+    let text = match count {
+        1 => "Click to see what happened.".to_string(),
+        n => format!("There were {n} freezes. Click to see the last one."),
+    };
+    with_app(|app| app.told = Some(time));
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_USER | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    copy_text(&mut data.szInfoTitle, &title);
+    copy_text(&mut data.szInfo, &text);
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
+fn stop_notice(window: HWND) {
+    let _ = unsafe { KillTimer(Some(window), NOTICE_TIMER) };
+}
+
+/// Fills a fixed Windows text field, always leaving the ending zero.
+fn copy_text(to: &mut [u16], text: &str) {
+    let room = to.len() - 1;
+    for (to, from) in to[..room].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+}
+
+/// Puts text on the clipboard. True when it worked.
+fn copy(window: HWND, text: &str) -> bool {
+    const UNICODE_TEXT: u32 = 13;
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        if OpenClipboard(Some(window)).is_err() {
+            return false;
+        }
+        let put = || -> windows::core::Result<()> {
+            EmptyClipboard()?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&units[..]))?;
+            // SAFETY: the memory is as large as the text. Windows owns it afterwards.
+            let to = GlobalLock(memory) as *mut u16;
+            if to.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), to, units.len());
+            let _ = GlobalUnlock(memory);
+            SetClipboardData(UNICODE_TEXT, Some(HANDLE(memory.0)))?;
+            Ok(())
+        };
+        let done = put().is_ok();
+        let _ = CloseClipboard();
+        done
+    }
 }
 
 fn act(window: HWND, action: Action) {
@@ -206,6 +362,13 @@ fn act(window: HWND, action: Action) {
         Action::Live => return open(window, Page::Live),
         Action::History => return open(window, Page::History),
         Action::Settings => return open(window, Page::Settings),
+        Action::Open(time) => return open_saved(window, time),
+        Action::Copy => {
+            let text = with_app(|app| app.view.report_text()).flatten();
+            let done = text.is_some_and(|text| copy(window, &text));
+            with_app(|app| app.view.copied = done);
+            return redraw(window);
+        }
         Action::Exit => {
             let _ = unsafe { DestroyWindow(window) };
             return;
@@ -227,11 +390,12 @@ fn act(window: HWND, action: Action) {
             settings::start_with_windows(!settings::starts_with_windows());
             with_app(|app| app.view.startup = settings::starts_with_windows());
         }
-        Action::ToggleNet | Action::ToggleAuto => {
+        Action::ToggleNet | Action::ToggleAuto | Action::ToggleNotify => {
             with_app(|app| {
                 let choices = &mut app.view.settings;
                 match action {
                     Action::ToggleNet => choices.net = !choices.net,
+                    Action::ToggleNotify => choices.notify = !choices.notify,
                     _ => choices.auto = !choices.auto,
                 }
                 choices.save();
@@ -270,8 +434,7 @@ fn key_down(window: HWND, key: VIRTUAL_KEY) {
                 choices.save();
             });
             stop_capture(window);
-            tray(window, false); // the tip shows the shortcut
-            tray(window, true);
+            tray(window, NIM_MODIFY); // the tip shows the shortcut
         } else {
             return;
         }
@@ -380,7 +543,7 @@ fn work_area(monitor: HMONITOR) -> RECT {
     info.rcWork
 }
 
-fn tray(window: HWND, add: bool) {
+fn tray(window: HWND, change: NOTIFY_ICON_MESSAGE) {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
@@ -389,19 +552,16 @@ fn tray(window: HWND, add: bool) {
         uCallbackMessage: WM_TRAY,
         ..Default::default()
     };
-    let shortcut = with_app(|app| app.view.settings.shortcut()).unwrap_or_default();
-    for (to, from) in data
-        .szTip
-        .iter_mut()
-        .zip(format!("WhyLag ({shortcut})").encode_utf16())
-    {
-        *to = from;
-    }
+    let (shortcut, unseen) =
+        with_app(|app| (app.view.settings.shortcut(), app.unseen)).unwrap_or_default();
+    let news = if unseen { ": noticed a freeze" } else { "" };
+    copy_text(&mut data.szTip, &format!("WhyLag ({shortcut}){news}"));
+    let icon = if unseen { 2 } else { 1 };
     unsafe {
         if let Ok(module) = GetModuleHandleW(None) {
             data.hIcon = LoadImageW(
                 Some(module.into()),
-                PCWSTR(1 as _),
+                PCWSTR(icon as _),
                 IMAGE_ICON,
                 GetSystemMetrics(SM_CXSMICON),
                 GetSystemMetrics(SM_CYSMICON),
@@ -410,7 +570,7 @@ fn tray(window: HWND, add: bool) {
             .map(|h| HICON(h.0))
             .unwrap_or_default();
         }
-        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &data);
+        let _ = Shell_NotifyIconW(change, &data);
     }
 }
 
@@ -438,7 +598,14 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             fit(window);
             redraw(window);
         }
+        WM_FROZE => froze(window, w.0 != 0, l.0 as u64),
+        WM_TIMER if w.0 == NOTICE_TIMER => try_notice(window),
         WM_TRAY => match l.0 as u32 {
+            NIN_BALLOONUSERCLICK => {
+                if let Some(time) = with_app(|app| app.told.take()).flatten() {
+                    open_saved(window, time);
+                }
+            }
             WM_LBUTTONUP => investigate(window),
             WM_RBUTTONUP => tray_menu(window),
             _ => {}
@@ -466,7 +633,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
         }
         WM_MOUSEMOVE => {
-            if with_app(|app| app.view.set_hover(app.view.action_at(point(l)))) == Some(true) {
+            if with_app(|app| app.view.mouse_at(Some(point(l)))) == Some(true) {
                 redraw(window);
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -478,7 +645,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
         }
         WM_MOUSELEAVE => {
-            if with_app(|app| app.view.set_hover(None)) == Some(true) {
+            if with_app(|app| app.view.mouse_at(None)) == Some(true) {
                 redraw(window);
             }
         }
@@ -523,13 +690,13 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
         }
         WM_DESTROY => {
-            tray(window, false);
+            tray(window, NIM_DELETE);
             unsafe { PostQuitMessage(0) };
         }
         _ => {
             // Explorer restarted, so the icon has to be added again.
             if with_app(|app| app.taskbar_created) == Some(message) {
-                tray(window, true);
+                tray(window, NIM_ADD);
             }
             return unsafe { DefWindowProcW(window, message, w, l) };
         }

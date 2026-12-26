@@ -1,6 +1,10 @@
 //! Remembers past freezes in one small text file on this PC.
 
-use crate::analyze::{Cause, Report, Verdict};
+use crate::{
+    analyze::{Cause, Report, Verdict},
+    model::Sample,
+    saved,
+};
 use std::{fs, io::Write, path::PathBuf, sync::Mutex, time::SystemTime};
 
 const KEEP: usize = 500;
@@ -82,13 +86,17 @@ fn load() -> Vec<Entry> {
     text.lines().filter_map(Entry::parse).collect()
 }
 
-pub fn add(entry: Entry) {
+/// Adds a freeze with its full report. Returns its time, or None when it was
+/// already in the list.
+pub fn add(entry: Entry, report: &Report, samples: &[Sample]) -> Option<u64> {
     let _lock = LOCK.lock().unwrap();
-    let Some(file) = file() else { return };
+    let file = file()?;
+    let time = entry.time;
     let mut entries = load();
     if repeats(&entries, &entry) {
-        return;
+        return None;
     }
+    saved::save(time, report, samples);
     if entries.len() >= KEEP {
         entries.drain(..entries.len() - KEEP / 2);
         entries.push(entry);
@@ -96,6 +104,7 @@ pub fn add(entry: Entry) {
     } else if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(file) {
         let _ = f.write_all(entry.line().as_bytes());
     }
+    Some(time)
 }
 
 pub fn clear() {
@@ -103,6 +112,7 @@ pub fn clear() {
     if let Some(file) = file() {
         let _ = fs::remove_file(file);
     }
+    saved::clear();
 }
 
 fn repeats(entries: &[Entry], new: &Entry) -> bool {
