@@ -17,7 +17,9 @@ happened and which program most likely caused it.
 - Notices short stutters in games. It sends the game in front an empty message a few times a
   second and times the answer, which changes nothing in the game. You can turn it off.
   It does not see every stutter, see [Limits](#limits).
-- Names a program only when it clearly stands out. Otherwise it says "Not sure".
+- Names a program only when it clearly stands out. Otherwise it says that there is no clear cause,
+  and which reading jumped the most.
+- In English or Arabic, from right to left.
 - Only watches. It never closes or changes other programs.
 - Reads what Windows itself noted, such as a graphics driver that restarted, disk errors, a crash
   or a sudden shutdown.
@@ -41,7 +43,7 @@ happened and which program most likely caused it.
 - **Games:** the game you are playing is saved when it ends, when you exit WhyLag? or when Windows
   shuts down. It is lost if the PC crashes or WhyLag? is ended in Task Manager.
 - **Processor heat:** it cannot see how hot the processor is, because Windows allows that only with
-  administrator rights. Freezes caused by it show up as "Not sure".
+  administrator rights. Freezes caused by it show up without a clear cause.
 
 ## Use
 
@@ -77,6 +79,7 @@ Raise the version in `Cargo.toml` for every update. Each build keeps its own num
 | `src/slow.rs`, `health.rs`, `days.rs` | The checkup: why it is slow, how the PC is doing, and numbers per day |
 | `src/feedback.rs` | What the user said about the answers |
 | `src/export.rs` | One file with everything needed to improve the answers |
+| `src/lang.rs` | The Arabic texts. Files and exports stay in English |
 | `src/install.rs` | Installing, updating and removing |
 | `src/example.rs` | The made-up report for new users |
 | `src/main.rs`, `src/view.rs` | Shortcut, tray icon and window |

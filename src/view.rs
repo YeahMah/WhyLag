@@ -1,13 +1,19 @@
 //! Draws the window. Nothing here runs while the window is hidden.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use whylag::{
     analyze::{Cause, Report, Verdict, analyze, frozen_times},
-    apps, example,
+    apps,
+    days::{self, Day},
+    example,
     feedback::{self, Answer},
     games::{self, Session},
     health::{Checkup, Kind, Place, State},
     install::version,
+    lang::{self, tr},
     log::{self, Entry},
     model::{Program, Sample, Usage},
     sampler::{HISTORY_SECS, LISTED, REPORT_SECS, last_minute},
@@ -74,6 +80,7 @@ pub enum Action {
     ToggleGames,
     ToggleSumUp,
     Theme(u32),
+    Language(u32),
     StutterMs(u32),
     /// Days of history.
     Keep(u32),
@@ -272,6 +279,7 @@ mod icon {
     pub const UPGRADE: &str = "\u{E74A}";
     pub const USER: &str = "\u{E77B}";
     pub const UNKNOWN: &str = "\u{E9CE}";
+    pub const LANGUAGE: &str = "\u{F2B7}";
     pub const GEAR: &str = "\u{E713}";
     pub const PROGRAM: &str = "\u{ECAA}";
 }
@@ -326,6 +334,10 @@ pub struct View {
     /// Only the freezes of this program.
     filter: Option<String>,
     games: Vec<Session>,
+    /// What jumped the most in each freeze without a clear cause.
+    jumps: HashMap<u64, Option<Jump>>,
+    /// Numbers of the last days, for the checkup.
+    days: Vec<Day>,
     /// What the user said about reports.
     answers: Vec<(u64, Answer)>,
     /// The open part of the checkup.
@@ -340,6 +352,8 @@ pub struct View {
     sliding: Option<(Action, Instant)>,
     /// The installed version that would be replaced.
     pub replaces: Option<String>,
+    #[cfg(test)]
+    texts: Vec<String>,
 }
 
 impl View {
@@ -373,6 +387,8 @@ impl View {
             from: 0,
             filter: None,
             games: Vec::new(),
+            jumps: HashMap::new(),
+            days: Vec::new(),
             answers: Vec::new(),
             look: 0,
             slow: None,
@@ -380,6 +396,8 @@ impl View {
             example: false,
             sliding: None,
             replaces: None,
+            #[cfg(test)]
+            texts: Vec::new(),
         }
     }
 
@@ -388,11 +406,44 @@ impl View {
         self.saved = saved::list();
         self.games = games::read();
         self.answers = feedback::read();
+        for e in self.entries.iter().filter(|e| e.cause == Cause::Unknown) {
+            if self.saved.contains(&e.time) && !self.jumps.contains_key(&e.time) {
+                let jump = saved::load(e.time).and_then(|(_, samples)| jump(&samples));
+                self.jumps.insert(e.time, jump);
+            }
+        }
+    }
+
+    /// What to say about the open report when it has no clear cause.
+    fn jump_text(&self) -> Option<String> {
+        let report = self.report.as_ref()?;
+        let unclear = report.cause == Cause::Unknown && report.verdict != Verdict::Nothing;
+        (unclear && !self.samples.is_empty()).then(|| jumped(jump(&self.samples)))
+    }
+
+    /// The line under a past freeze.
+    fn reason(&self, e: &Entry) -> String {
+        let how = if e.auto { ", noticed by itself" } else { "" };
+        let jump = self.jumps.get(&e.time).copied();
+        let text = match (e.cause, jump) {
+            // The title already says that there is no clear cause.
+            (Cause::Unknown, Some(jump)) if e.name.is_empty() => jumped(jump),
+            (Cause::Unknown, None) if e.name.is_empty() => "No readings were kept".into(),
+            (Cause::Unknown, Some(Some((part, most)))) => {
+                format!("No clear cause, {part} up to {most:.0}%")
+            }
+            (Cause::Unknown, _) => "No clear cause".into(),
+            (Cause::Stutter, _) => "Stutter, no clear cause".into(),
+            (cause, _) => cause.text().into(),
+        };
+        text + how
     }
 
     /// Finds out why the PC is slow, from all readings.
     pub fn set_slow(&mut self, samples: &[Sample]) {
         self.slow = slow::look(samples);
+        self.days = days::read();
+        self.entries = log::read();
     }
 
     pub fn set_look(&mut self, look: u8) {
@@ -520,22 +571,23 @@ impl View {
         let mut lines = vec![format!(
             "WhyLag? {}, {}",
             version(),
-            moment(self.time)
+            tr(&moment(self.time))
         )];
-        let headline = apps::show(headline);
-        lines.push(label.map_or(headline.clone(), |l| format!("{l}: {headline}")));
-        lines.extend(note.map(String::from));
+        let headline = tr(&apps::show(headline));
+        lines.push(label.map_or(headline.clone(), |l| format!("{}: {headline}", tr(l))));
+        lines.extend(note.map(tr));
+        lines.extend(self.jump_text().map(|t| tr(&t)));
         lines.push(String::new());
-        lines.extend(report.details.iter().map(|line| tidy(report, line)));
+        lines.extend(report.details.iter().map(|line| tr(&tidy(report, line))));
         if let Some(tip) = &report.tip {
-            lines.extend([String::new(), "What you can do:".into(), tidy(report, tip)]);
+            lines.extend([String::new(), format!("{}:", tr("What you can do")), tr(&tidy(report, tip))]);
         }
         if self.samples.is_empty() {
             return Some(lines.join("\r\n"));
         }
-        lines.extend([String::new(), "Highest in the last minute:".into()]);
+        lines.extend([String::new(), format!("{}:", tr("Highest in the last minute"))]);
         for row in self.rows() {
-            lines.push(format!("{}: {}", row.name, row.report(&self.samples)));
+            lines.push(format!("{}: {}", tr(row.name), tr(&row.report(&self.samples))));
         }
         Some(lines.join("\r\n"))
     }
@@ -562,12 +614,14 @@ impl View {
             });
         }
         rows.push(Row::percent("Disk", Sample::disk_percent));
+        // Next to the other calm one, see `Row::calm`.
+        rows.sort_by_key(Row::calm);
         let live = matches!(self.page, Page::Live);
         let graphics = |row: &Row| matches!(row.part, Part::Graphics | Part::Heat);
         if live && self.settings.hides_games() {
             rows.retain(|row| !graphics(row));
         } else if live && self.settings.mode == 1 {
-            rows.sort_by_key(|row| !graphics(row));
+            rows.sort_by_key(|row| row.part != Part::Graphics);
         }
         // The large window also shows the time before the check was turned on.
         if (live && self.settings.net) || (!live && has(|s| s.net.is_some())) {
@@ -682,7 +736,17 @@ impl View {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let screen = BeginPaint(window, &mut ps);
-            let (width, height) = self.measure(GetDpiForWindow(window));
+            self.draw(screen, GetDpiForWindow(window), |dc, _, width, height| {
+                let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
+            });
+            let _ = EndPaint(window, &ps);
+        }
+    }
+
+    /// Draws everything off screen. `done` gets the picture, its pixels and size.
+    fn draw(&mut self, screen: HDC, dpi: u32, done: impl FnOnce(HDC, &[u32], i32, i32)) {
+        unsafe {
+            let (width, height) = self.measure(dpi);
             // Draw off screen and copy once, so nothing flickers.
             let dc = CreateCompatibleDC(Some(screen));
             let info = BITMAPINFO {
@@ -700,15 +764,15 @@ impl View {
             let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
             else {
                 let _ = DeleteDC(dc);
-                let _ = EndPaint(window, &ps);
                 return;
             };
             let old = SelectObject(dc, bitmap.into());
-            let mut pen = Pen::new(dc, GetDpiForWindow(window), self.theme(), true);
+            let mut pen = Pen::new(dc, dpi, self.theme(), true);
             // SAFETY: the bitmap has this many pixels and is deleted after the pen.
             pen.pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
             pen.stride = width;
             pen.cursor = self.cursor;
+            pen.mirror = if lang::arabic() { width } else { 0 };
             pen.fill(
                 RECT {
                     left: 0,
@@ -721,13 +785,16 @@ impl View {
             self.layout(&mut pen);
             let buttons = std::mem::take(&mut pen.buttons);
             let charts = std::mem::take(&mut pen.charts);
+            #[cfg(test)]
+            self.texts.append(&mut pen.texts);
             drop(pen);
             (self.buttons, self.charts) = (buttons, charts);
-            let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
+            let _ = GdiFlush();
+            // SAFETY: as above, and nothing draws any more.
+            done(dc, std::slice::from_raw_parts(bits as *const u32, (width * height) as usize), width, height);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
-            let _ = EndPaint(window, &ps);
         }
     }
 
@@ -790,14 +857,18 @@ impl View {
                 return if settings { self.settings(p) } else { self.checkup(p) };
             }
             if !settings {
+                let mut lowest = top;
                 for look in 0..3 {
                     p.y = top;
                     p.column(left + (one - overlap) * look as i32, one);
                     p.text(LOOKS[look as usize], 20, true, p.theme.text);
                     p.space(12);
                     self.part_of_checkup(p, look);
+                    lowest = lowest.max(p.y);
                 }
-                return;
+                p.y = lowest + p.px(22);
+                p.column(left, (one - overlap) * 2 + one);
+                return self.month(p, bottom);
             }
             for (i, groups) in [&[0][..], &[1, 3], &[2]].into_iter().enumerate() {
                 p.y = top;
@@ -827,8 +898,8 @@ impl View {
             p.column(left, main);
             let rows = self.rows();
             let room = bottom - body - p.px(28);
-            let tile = p.tile_height(room, rows.len(), 102, 280);
-            p.tiles(&rows, &self.samples, false, tile, |row| Some(self.note(row)));
+            let heights = p.tile_heights(room, &rows, &self.samples, 102, 330);
+            p.tiles(&rows, &self.samples, false, &heights, |row| Some(self.note(row)));
             p.space(10);
             let text = "Point at a chart to go back in time. Click it for a report about that moment.";
             p.under_charts(text, &self.samples, log::now());
@@ -871,11 +942,14 @@ impl View {
             }
         });
         p.space(12);
-        p.card(|p| self.mode(p));
+        p.card(|p| {
+            self.mode(p);
+            p.divider();
+            self.language(p);
+        });
         p.space(18);
         let y = p.y;
-        p.button("Start", Action::Live, self.state(Action::Live));
-        let next = p.buttons.last().map_or(0, |b| b.0.right) + p.px(8);
+        let next = p.button("Start", Action::Live, self.state(Action::Live)) + p.px(8);
         p.y = y;
         p.button_at(next, "See an example", Action::Example, self.state(Action::Example));
     }
@@ -914,10 +988,11 @@ impl View {
                 p.option(icon, name, about, 0, |_, _| {});
             }
         });
+        p.space(12);
+        p.card(|p| self.language(p));
         p.space(18);
         let y = p.y;
-        p.button(button, Action::Install, self.state(Action::Install));
-        let next = p.buttons.last().map_or(0, |b| b.0.right) + p.px(8);
+        let next = p.button(button, Action::Install, self.state(Action::Install)) + p.px(8);
         p.y = y;
         p.button_at(next, "Not now", Action::NotNow, self.state(Action::NotNow));
     }
@@ -991,7 +1066,7 @@ impl View {
         if self.settings.hides_games() {
             columns.retain(|c| c.0 != Part::Graphics);
         }
-        let width = p.px(74);
+        let width = p.px(if p.mirror > 0 { 84 } else { 74 }); // Arabic names are longer
         // On a small screen, names matter more than the last column.
         if right - left - width * (columns.len() as i32) < p.px(130) {
             columns.pop();
@@ -1016,7 +1091,7 @@ impl View {
             if focus {
                 p.outline(r, 6);
             }
-            p.buttons.push((r, Action::Sort(part)));
+            p.button_pushed(r, Action::Sort(part));
         }
         let mut list: Vec<&Program> = picked
             .or(self.samples.last())
@@ -1130,7 +1205,8 @@ impl View {
         let left = p.at(EDGE + INSIDE);
         let width = (p.end(EDGE + INSIDE) - left) / 7;
         for (i, (count, weekday)) in days.into_iter().enumerate() {
-            let left = left + width * i as i32;
+            // Days run to the right in every language, like the charts.
+            let left = left + width * if p.mirror > 0 { 6 - i } else { i } as i32;
             let label = RECT {
                 left,
                 top: r.bottom - p.px(28),
@@ -1163,6 +1239,88 @@ impl View {
             }
         }
         p.y = r.bottom;
+    }
+
+    /// The last 30 days in three small charts, if there is room for them.
+    fn month(&self, p: &mut Pen, bottom: i32) {
+        const DAY: u64 = 24 * 3600;
+        const SHOWN: usize = 30;
+        let height = (bottom - p.y).min(p.px(290));
+        if height < p.px(190) {
+            return;
+        }
+        let card = RECT { left: p.at(EDGE), top: p.y, right: p.end(EDGE), bottom: p.y + height };
+        p.round(card, 12, p.theme.card);
+        let (left, right) = (p.at(EDGE + INSIDE), p.end(EDGE + INSIDE));
+        let title = RECT { left, top: card.top + p.px(8), right, bottom: card.top + p.px(36) };
+        p.label("Last 30 days", title, 15, true, p.theme.text, DT_LEFT);
+        let watched = self.days.iter().filter(|d| d.watched > 0.0).count();
+        if watched < 7 {
+            let text = "It fills up day by day while WhyLag? runs.";
+            p.label(text, title, 12, false, p.theme.soft, DT_RIGHT);
+        }
+
+        let now = log::now();
+        let date = |unix: u64| {
+            let t = local(unix).1;
+            (t.wYear, t.wMonth, t.wDay)
+        };
+        let ago = |i: usize| now.saturating_sub((SHOWN - 1 - i) as u64 * DAY);
+        let entries: Vec<_> = self.entries.iter().map(|e| date(e.time)).collect();
+        let freezes = |i: usize| entries.iter().filter(|d| **d == date(ago(i))).count() as f64;
+        let minutes = |i: usize, value: fn(&Day) -> f64| {
+            let day = (ago(i) / DAY) as u32;
+            self.days.iter().find(|d| d.day == day).map_or(0.0, |d| (value(d) / 60.0).round())
+        };
+        let charts: [(&str, Vec<f64>, &str, f64, COLORREF); 3] = [
+            ("Freezes", (0..SHOWN).map(freezes).collect(), "", 3.0, p.theme.accent),
+            (
+                "Memory almost full",
+                (0..SHOWN).map(|i| minutes(i, |d| d.memory)).collect(),
+                " min",
+                10.0,
+                p.theme.parts[Part::Memory as usize],
+            ),
+            (
+                "Processor fully busy",
+                (0..SHOWN).map(|i| minutes(i, |d| d.cpu)).collect(),
+                " min",
+                10.0,
+                p.theme.parts[Part::Cpu as usize],
+            ),
+        ];
+        let gap = p.px(32);
+        let wide = (right - left - gap * 2) / 3;
+        for (i, (name, values, unit, least, color)) in charts.into_iter().enumerate() {
+            let left = left + (wide + gap) * i as i32;
+            let top = title.bottom + p.px(8);
+            let head = RECT { left, top, right: left + wide, bottom: top + p.px(22) };
+            p.label(name, head, 13, false, p.theme.text, DT_LEFT);
+            let sum: f64 = values.iter().sum();
+            let text = if sum > 0.0 { format!("{sum:.0}{unit} in total") } else { "none".into() };
+            p.label(&text, head, 13, true, p.theme.text, DT_RIGHT);
+
+            let foot = RECT { top: card.bottom - p.px(30), bottom: card.bottom - p.px(10), ..head };
+            let base = foot.top - p.px(4);
+            let room = base - head.bottom - p.px(10);
+            // One small number should not look like a disaster.
+            let most = values.iter().copied().fold(least, f64::max);
+            for (day, value) in values.into_iter().enumerate() {
+                // Days run to the right in every language, like the charts.
+                let at = if p.mirror > 0 { SHOWN - 1 - day } else { day } as i32;
+                let from = left + wide * at / SHOWN as i32;
+                let to = left + wide * (at + 1) / SHOWN as i32 - p.px(3);
+                let height = ((room as f64 * value / most) as i32).max(p.px(3));
+                let bar = RECT { left: from, top: base - height, right: to, bottom: base };
+                p.round(bar, 3, if value > 0.0 { color } else { p.theme.line });
+            }
+            let first = when(ago(0));
+            let first = first.split(',').next().unwrap_or_default();
+            let (start, end) = if p.mirror > 0 { (DT_RIGHT, DT_LEFT) } else { (DT_LEFT, DT_RIGHT) };
+            p.label(first, foot, 12, false, p.theme.soft, start);
+            p.label("Today", foot, 12, false, p.theme.soft, end);
+        }
+        p.y = card.bottom;
     }
 
     fn state(&self, action: Action) -> (bool, bool) {
@@ -1204,8 +1362,9 @@ impl View {
     fn live(&self, p: &mut Pen) {
         self.headline(p);
         p.space(14);
-        let tile = p.px(102);
-        p.tiles(&self.rows(), &self.samples, false, tile, |row| Some(self.note(row)));
+        let rows = self.rows();
+        let heights = p.small_heights(&rows, &self.samples, 102);
+        p.tiles(&rows, &self.samples, false, &heights, |row| Some(self.note(row)));
         p.space(10);
         let text = "You can close this window. It keeps watching.";
         p.under_charts(text, &self.samples, log::now());
@@ -1506,7 +1665,9 @@ impl View {
             p.text_in(left, right, label, 13, true, p.theme.accent);
         }
         p.text_in(left, right, &apps::show(headline), 26, true, p.theme.text);
-        let remarks: Vec<&str> = note.into_iter().chain(self.repeats.as_deref()).collect();
+        let jump = self.jump_text();
+        let remarks: Vec<&str> =
+            note.into_iter().chain(jump.as_deref()).chain(self.repeats.as_deref()).collect();
         if !remarks.is_empty() {
             p.space(2);
             p.text_in(left, right, &remarks.join(". "), 13, false, p.theme.soft);
@@ -1536,11 +1697,11 @@ impl View {
             return;
         }
         let rows = self.rows();
-        let tile = match bottom {
-            Some(bottom) => p.tile_height(bottom - p.y - p.px(28), rows.len(), 64, 220),
-            None => p.px(84),
+        let heights = match bottom {
+            Some(bottom) => p.tile_heights(bottom - p.y - p.px(28), &rows, samples, 64, 260),
+            None => p.small_heights(&rows, samples, 84),
         };
-        p.tiles(&rows, samples, true, tile, |_| None);
+        p.tiles(&rows, samples, true, &heights, |_| None);
         p.space(10);
         let mut text = format!("Highest in the minute before {}.", moment(self.time));
         let froze = !frozen_times(samples).is_empty();
@@ -1592,8 +1753,7 @@ impl View {
         let (top, mut left) = (p.y, p.at(PAD));
         for &(name, action) in items {
             p.y = top;
-            p.button_at(left, name, action, self.state(action));
-            left = p.buttons.last().map_or(left, |b| b.0.right) + p.px(8);
+            left = p.button_at(left, name, action, self.state(action)) + p.px(8);
         }
     }
 
@@ -1745,10 +1905,9 @@ impl View {
     fn rows_of(&self, p: &mut Pen, entries: &[&Entry]) {
         for e in entries {
             let icon = (e.name.as_str(), Part::behind(e.cause));
-            let how = if e.auto { ", noticed by itself" } else { "" };
             let open = Action::Open(e.time);
             let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
-            let cause = format!("{}{how}", e.cause.text());
+            let cause = self.reason(e);
             // The large window shows the report next to the list.
             let shown = self.wide && self.report.is_some() && self.time == e.time;
             let color = color_of(e.cause, p.theme);
@@ -1818,6 +1977,16 @@ impl View {
         });
     }
 
+    fn language(&self, p: &mut Pen) {
+        let language = self.settings.language;
+        let items = [
+            ("Auto", Action::Language(0), language == 0),
+            ("English", Action::Language(1), language == 1),
+            ("العربية", Action::Language(2), language == 2),
+        ];
+        self.choice(p, icon::LANGUAGE, "Language", "Auto follows Windows.", &items);
+    }
+
     fn mode(&self, p: &mut Pen) {
         let mode = self.settings.mode;
         let items = [
@@ -1865,6 +2034,8 @@ impl View {
                 ("Dark", Action::Theme(2), theme == 2),
             ];
             self.choice(p, icon::BRIGHTNESS, "Colors", "Auto follows Windows.", &items);
+            p.divider();
+            self.language(p);
         });
         p.space(12);
         p.card(|p| {
@@ -1994,6 +2165,37 @@ fn tidy(report: &Report, line: &str) -> String {
     apps::tidy(line, &own)
 }
 
+/// A part of the PC and how high it went, in percent.
+type Jump = (&'static str, f64);
+type Value = fn(&Sample) -> f64;
+
+/// What rose the most above its usual level. None when all of it was calm.
+fn jump(samples: &[Sample]) -> Option<Jump> {
+    /// Less is always there.
+    const LEAST: f64 = 5.0;
+    let parts: [(&str, Value); 4] = [
+        ("CPU", |s| s.cpu),
+        ("Memory", Sample::mem_percent),
+        ("Graphics", Sample::gpu_percent),
+        ("Disk", Sample::disk_percent),
+    ];
+    let rise = |(name, value): (&'static str, Value)| {
+        let mut values: Vec<f64> = samples.iter().map(value).collect();
+        values.sort_by(f64::total_cmp);
+        let (most, usual) = (*values.last()?, values[values.len() / 2]);
+        Some((most - usual, (name, most)))
+    };
+    let highest = parts.into_iter().filter_map(rise).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    (highest.0 >= LEAST).then_some(highest.1)
+}
+
+fn jumped(jump: Option<Jump>) -> String {
+    match jump {
+        Some((part, most)) => format!("Biggest jump: {part} up to {most:.0}%"),
+        None => "Nothing stood out in the readings".into(),
+    }
+}
+
 fn color_of(cause: Cause, theme: &Theme) -> COLORREF {
     if matches!(cause, Cause::Crash | Cause::Shutdown | Cause::Hardware) {
         return theme.hot;
@@ -2099,6 +2301,22 @@ impl Row {
     /// is none.
     fn hot(&self, value: f64) -> bool {
         value >= HOT && self.part != Part::Graphics
+    }
+
+    /// Heat and ping hardly move, so they need less room.
+    fn calm(&self) -> bool {
+        matches!(self.part, Part::Heat | Part::Internet)
+    }
+
+    /// Whether it was too high for some seconds, so it deserves more room.
+    fn trouble(&self, samples: &[Sample], span: i32) -> bool {
+        const LEAST: f64 = 5.0;
+        let from = samples.last().map_or(0.0, |s| s.t) - span as f64;
+        let slowed = |s: &Sample| {
+            self.part == Part::Heat && s.gpu.and_then(|g| g.heat).is_some_and(|h| h.slowed)
+        };
+        let bad = |s: &&Sample| s.t > from && (self.hot((self.value)(s)) || slowed(s));
+        samples.iter().filter(bad).map(|s| s.dt).sum::<f64>() >= LEAST
     }
 
     fn highest<'a>(&self, samples: &'a [Sample]) -> Option<&'a Sample> {
@@ -2241,6 +2459,12 @@ struct Pen<'a> {
     buttons: Vec<(RECT, Action)>,
     charts: Charts,
     cursor: Option<i32>,
+    /// The width of the window when everything goes from right to left, or 0.
+    /// The layout counts from the left, and only drawing turns it around.
+    mirror: i32,
+    /// Every text that was drawn.
+    #[cfg(test)]
+    texts: Vec<String>,
 }
 
 impl Pen<'_> {
@@ -2262,7 +2486,33 @@ impl Pen<'_> {
             buttons: Vec::new(),
             charts: Charts::default(),
             cursor: None,
+            mirror: 0,
+            #[cfg(test)]
+            texts: Vec::new(),
         }
+    }
+
+    /// Where a box really is in the window.
+    fn place(&self, r: RECT) -> RECT {
+        if self.mirror == 0 {
+            return r;
+        }
+        RECT { left: self.mirror - r.right, right: self.mirror - r.left, ..r }
+    }
+
+    /// How to draw a text at this side: from right to left when it is Arabic.
+    fn side(&self, text: &str, align: DRAW_TEXT_FORMAT) -> DRAW_TEXT_FORMAT {
+        let align = match align {
+            DT_LEFT if self.mirror > 0 => DT_RIGHT,
+            DT_RIGHT if self.mirror > 0 => DT_LEFT,
+            align => align,
+        };
+        if lang::has_arabic(text) { align | DT_RTLREADING } else { align }
+    }
+
+    fn button_pushed(&mut self, r: RECT, action: Action) {
+        let r = self.place(r);
+        self.buttons.push((r, action));
     }
 
     fn px(&self, v: i32) -> i32 {
@@ -2291,7 +2541,9 @@ impl Pen<'_> {
                     let id = PCWSTR(1 as _);
                     let icon = LoadImageW(Some(module.into()), id, IMAGE_ICON, size, size, LR_SHARED);
                     if let Ok(icon) = icon {
-                        let (x, y, icon) = (self.at(PAD), self.y, HICON(icon.0));
+                        let left = self.at(PAD);
+                        let r = RECT { left, right: left + size, ..Default::default() };
+                        let (x, y, icon) = (self.place(r).left, self.y, HICON(icon.0));
                         let _ = DrawIconEx(self.dc, x, y, icon, size, size, 0, None, DI_NORMAL);
                     }
                 }
@@ -2308,7 +2560,7 @@ impl Pen<'_> {
         if self.draw {
             unsafe {
                 SetDCBrushColor(self.dc, color);
-                FillRect(self.dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+                FillRect(self.dc, &self.place(r), HBRUSH(GetStockObject(DC_BRUSH).0));
             }
         }
     }
@@ -2324,6 +2576,7 @@ impl Pen<'_> {
         if self.pixels.is_empty() {
             return;
         }
+        let r = self.place(r);
         let _ = unsafe { GdiFlush() }; // GDI must be done before touching the pixels
         let half = ((r.right - r.left) as f32 / 2.0, (r.bottom - r.top) as f32 / 2.0);
         let center = (r.left as f32 + half.0, r.top as f32 + half.1);
@@ -2453,6 +2706,9 @@ impl Pen<'_> {
         color: COLORREF,
     ) {
         self.font(size, bold, color);
+        #[cfg(test)]
+        self.texts.push(text.into());
+        let text = tr(text);
         let mut units: Vec<u16> = text.encode_utf16().collect();
         let mut r = RECT {
             left,
@@ -2461,12 +2717,12 @@ impl Pen<'_> {
             bottom: self.y,
         };
         // Program names can be long and have no spaces, so allow breaks inside.
-        let format = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+        let format = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | self.side(&text, DT_LEFT);
         unsafe {
             DrawTextW(self.dc, &mut units, &mut r, format | DT_CALCRECT);
             r.right = right;
             if self.draw {
-                DrawTextW(self.dc, &mut units, &mut r, format);
+                DrawTextW(self.dc, &mut units, &mut self.place(r), format);
             }
         }
         self.y = r.bottom;
@@ -2476,7 +2732,7 @@ impl Pen<'_> {
     fn label(
         &mut self,
         text: &str,
-        mut r: RECT,
+        r: RECT,
         size: i32,
         bold: bool,
         color: COLORREF,
@@ -2484,9 +2740,13 @@ impl Pen<'_> {
     ) {
         if self.draw && !text.is_empty() {
             self.font(size, bold, color);
+            #[cfg(test)]
+            self.texts.push(text.into());
+            let text = tr(text);
             let mut units: Vec<u16> = text.encode_utf16().collect();
-            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align;
-            unsafe { DrawTextW(self.dc, &mut units, &mut r, format) };
+            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+            let format = format | self.side(&text, align);
+            unsafe { DrawTextW(self.dc, &mut units, &mut self.place(r), format) };
         }
     }
 
@@ -2498,7 +2758,7 @@ impl Pen<'_> {
     fn symbol_at(
         &mut self,
         icon: &str,
-        mut r: RECT,
+        r: RECT,
         size: i32,
         color: COLORREF,
         align: DRAW_TEXT_FORMAT,
@@ -2506,8 +2766,8 @@ impl Pen<'_> {
         if self.draw {
             self.face(size, Face::Icons, color);
             let mut units: Vec<u16> = icon.encode_utf16().collect();
-            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align;
-            unsafe { DrawTextW(self.dc, &mut units, &mut r, format) };
+            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | self.side(icon, align);
+            unsafe { DrawTextW(self.dc, &mut units, &mut self.place(r), format) };
         }
     }
 
@@ -2519,6 +2779,7 @@ impl Pen<'_> {
         }
         let size = r.right - r.left;
         if let Some(icon) = apps::icon(name, size) {
+            let r = self.place(r);
             let _ = unsafe { DrawIconEx(self.dc, r.left, r.top, icon, size, size, 0, None, DI_NORMAL) };
             return;
         }
@@ -2539,7 +2800,7 @@ impl Pen<'_> {
             return 0; // Windows would read past the end of an empty text
         }
         self.font(size, bold, self.theme.text);
-        let mut units: Vec<u16> = text.encode_utf16().collect();
+        let mut units: Vec<u16> = tr(text).encode_utf16().collect();
         let mut r = RECT::default();
         unsafe {
             DrawTextW(
@@ -2579,7 +2840,7 @@ impl Pen<'_> {
         if focus {
             self.outline(r, 7);
         }
-        self.buttons.push((r, action));
+        self.button_pushed(r, action);
     }
 
     /// Slides from left (0, off) to right (1, on).
@@ -2611,7 +2872,7 @@ impl Pen<'_> {
         if focus {
             self.outline(around, 40);
         }
-        self.buttons.push((around, action));
+        self.button_pushed(around, action);
     }
 
     fn key_width(&mut self, key: &str) -> i32 {
@@ -2641,6 +2902,11 @@ impl Pen<'_> {
             back = mix(back, self.theme.text, 0.12);
         }
         let mut left = r.left;
+        // Keys are read from left to right in every language.
+        let mut keys = keys.to_vec();
+        if self.mirror > 0 {
+            keys.reverse();
+        }
         for key in keys {
             let right = left + self.key_width(key);
             let cap = RECT { left, right, ..r };
@@ -2658,14 +2924,15 @@ impl Pen<'_> {
         if focus {
             self.outline(around, 9);
         }
-        self.buttons.push((around, action));
+        self.button_pushed(around, action);
     }
 
-    fn button(&mut self, text: &str, action: Action, state: (bool, bool)) {
-        self.button_at(self.at(PAD), text, action, state);
+    /// Returns where it ends.
+    fn button(&mut self, text: &str, action: Action, state: (bool, bool)) -> i32 {
+        self.button_at(self.at(PAD), text, action, state)
     }
 
-    fn button_at(&mut self, left: i32, text: &str, action: Action, state: (bool, bool)) {
+    fn button_at(&mut self, left: i32, text: &str, action: Action, state: (bool, bool)) -> i32 {
         let right = left + self.width(text, 13, true) + self.px(28);
         let r = RECT {
             left,
@@ -2684,8 +2951,9 @@ impl Pen<'_> {
         if focus {
             self.outline(r, 8);
         }
-        self.buttons.push((r, action));
+        self.button_pushed(r, action);
         self.y = r.bottom;
+        r.right
     }
 
     /// One setting in a card: icon, name, short explanation, and on the right
@@ -2790,7 +3058,7 @@ impl Pen<'_> {
             if focus {
                 self.outline(r, 8);
             }
-            self.buttons.push((r, action));
+            self.button_pushed(r, action);
         }
         let size = self.px(26);
         let icon = RECT {
@@ -2856,11 +3124,42 @@ impl Pen<'_> {
         self.y = r.bottom;
     }
 
-    /// How high charts can be, in pixels, to fill this room together.
-    fn tile_height(&self, room: i32, count: usize, least: i32, most: i32) -> i32 {
-        let rows = count.div_ceil(2).max(1) as i32;
-        let height = (room - self.px(8) * (rows - 1)) / rows;
-        height.clamp(self.px(least), self.px(most))
+    /// How high each pair of charts can be, in pixels, to fill this room
+    /// together. Calm ones get less of it, and those with trouble more.
+    fn tile_heights(
+        &self,
+        room: i32,
+        rows: &[Row],
+        samples: &[Sample],
+        least: i32,
+        most: i32,
+    ) -> Vec<i32> {
+        let shares: Vec<(f32, bool)> = rows
+            .chunks(2)
+            .map(|pair| match pair.iter().any(|r| r.trouble(samples, self.span)) {
+                true => (1.4, false),
+                false if pair.iter().all(Row::calm) => (0.55, true),
+                false => (1.0, false),
+            })
+            .collect();
+        let all: f32 = shares.iter().map(|s| s.0).sum();
+        let room = room - self.px(8) * (shares.len() as i32 - 1);
+        let height = |(share, calm): (f32, bool)| {
+            let least = if calm { least - 14 } else { least };
+            ((room as f32 * share / all) as i32).clamp(self.px(least), self.px(most))
+        };
+        shares.into_iter().map(height).collect()
+    }
+
+    /// The same for the small window, which grows with its content.
+    fn small_heights(&self, rows: &[Row], samples: &[Sample], usual: i32) -> Vec<i32> {
+        rows.chunks(2)
+            .map(|pair| match pair.iter().any(|r| r.trouble(samples, self.span)) {
+                true => self.px(usual + 24),
+                false if pair.iter().all(Row::calm) => self.px(usual - 14),
+                false => self.px(usual),
+            })
+            .collect()
     }
 
     /// All charts, two next to each other. `note` is the line under a chart.
@@ -2869,12 +3168,12 @@ impl Pen<'_> {
         rows: &[Row],
         samples: &[Sample],
         peak: bool,
-        height: i32,
+        heights: &[i32],
         note: impl Fn(&Row) -> Option<(String, String)>,
     ) {
         let (left, right, gap) = (self.at(EDGE), self.end(EDGE), self.px(8));
         let half = (right - left - gap) / 2;
-        for (i, pair) in rows.chunks(2).enumerate() {
+        for (i, (pair, &height)) in rows.chunks(2).zip(heights).enumerate() {
             if i > 0 {
                 self.y += gap;
             }
@@ -2955,7 +3254,11 @@ impl Pen<'_> {
             right,
             bottom: r.bottom - self.px(if note.is_some() { 28 } else { 10 }),
         };
-        self.chart(chart, row, samples, color);
+        // Time runs to the right in every language.
+        let place = self.place(chart);
+        let mirror = std::mem::take(&mut self.mirror);
+        self.chart(place, row, samples, color);
+        self.mirror = mirror;
         if let Some((name, value)) = note {
             let r = RECT {
                 left,
@@ -2971,7 +3274,7 @@ impl Pen<'_> {
             };
             self.label(&name, r, 12, false, self.theme.soft, DT_LEFT);
         }
-        self.charts.places.push(chart);
+        self.charts.places.push(place);
         self.charts.span = self.span;
     }
 
@@ -3081,5 +3384,220 @@ impl Drop for Pen<'_> {
                 let _ = DeleteObject((*font).into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whylag::{
+        analyze::sudden_shutdown,
+        health::{Item, Starter},
+        heat::Heat,
+        model::NetUse,
+    };
+
+    /// Ten minutes with something of everything.
+    fn samples() -> Vec<Sample> {
+        let minute = example::minute();
+        (0..600)
+            .map(|i| {
+                let mut s = minute[i % 60].clone();
+                s.t = 1000.0 + i as f64;
+                s.net = Some(NetUse { ms: Some(70.0 + (i % 7) as f64), router_ok: Some(true) });
+                if let Some(g) = &mut s.gpu {
+                    g.heat = Some(Heat { degrees: 61.0, slowed: false });
+                }
+                if i < 540 {
+                    (s.hung, s.cpu) = (None, 20.0 + (i % 13) as f64);
+                }
+                let program = |name: &str, cpu, ram| Program {
+                    name: name.into(),
+                    cpu,
+                    ram,
+                    gpu: cpu / 2.0,
+                    io: cpu * 1e6,
+                };
+                s.programs = vec![
+                    program("chrome.exe", 12.0, 2.1e9),
+                    program("Windows Defender", 3.0, 3e8),
+                    program("my-game.exe", 40.0, 5e9),
+                ];
+                s
+            })
+            .collect()
+    }
+
+    fn view(mode: u32, dpi: u32, full: Option<(i32, i32)>) -> View {
+        let settings = Settings { mode, net: true, theme: 2, language: 2, ..Default::default() };
+        let mut v = View::new(settings, true);
+        v.set_full(full, dpi);
+        let now = log::now();
+        let entry = |ago: u64, name: &str, cause, auto| Entry { time: now - ago, name: name.into(), cause, auto };
+        v.entries = vec![
+            entry(900_000, "my-game.exe", Cause::Crash, true),
+            entry(500_000, "", Cause::Shutdown, true),
+            entry(200_000, "", Cause::Memory, false),
+            entry(90_000, "my-game.exe", Cause::Stutter, true),
+            entry(9000, "my-game.exe", Cause::Unknown, true),
+            entry(5000, "", Cause::Unknown, false),
+            entry(60, "video-export.exe", Cause::Cpu, true),
+        ];
+        v.saved = v.entries.iter().map(|e| e.time).collect();
+        v.jumps = [(now - 9000, Some(("CPU", 64.0))), (now - 5000, Some(("Disk", 31.0)))].into();
+        let game = |time, freezes, stutters| Session {
+            time,
+            name: "my-game.exe".into(),
+            secs: 7500.0,
+            hottest: 71.0,
+            freezes,
+            stutters,
+        };
+        v.games = vec![game(now - 9000, 0, 0), game(now - 500, 2, 1)];
+        let day = (now / 86_400) as u32;
+        v.days = (0..20)
+            .map(|i| Day {
+                day: day - i,
+                watched: 9000.0,
+                memory: (i % 4) as f64 * 300.0,
+                cpu: (i % 5) as f64 * 90.0,
+                disk: 0.0,
+            })
+            .collect();
+        let item = |kind, state, title: &str, about: &str, place| Item {
+            kind,
+            state,
+            title: title.into(),
+            about: about.into(),
+            place,
+        };
+        v.checkup = Some(Checkup {
+            items: vec![
+                item(
+                    Kind::Drive,
+                    State::Look,
+                    "Drive C is almost full",
+                    "C: has 8 GB free of 500. Windows gets slow without room.",
+                    Some(Place::Storage),
+                ),
+                item(Kind::Restart, State::Good, "Restarted 3 days ago", "Now and then a restart is good.", None),
+                item(Kind::Startup, State::Good, "4 programs start with Windows", "See which ones under Startup.", None),
+                item(Kind::Upgrade, State::Note, "Is an upgrade worth it?", "It needs 7 days of use to say. So far: 2.", None),
+            ],
+            starters: vec![Starter { name: "Steam".into(), file: None }],
+        });
+        v
+    }
+
+    /// Set WHYLAG_PICTURES to a folder to look at the pages.
+    fn draw(v: &mut View, dpi: u32, name: &str) {
+        v.draw(HDC::default(), dpi, |_, pixels, width, height| {
+            assert!(pixels.iter().any(|p| p & 0xFF_FFFF != v_back()), "{name} is empty");
+            let Some(folder) = std::env::var_os("WHYLAG_PICTURES") else { return };
+            let size = pixels.len() * 4;
+            let mut file = b"BM".to_vec();
+            for n in [54 + size as u32, 0, 54, 40, width as u32, -height as u32, 1 | 32 << 16, 0, size as u32, 0, 0, 0, 0] {
+                file.extend(n.to_le_bytes());
+            }
+            file.extend(pixels.iter().flat_map(|p| p.to_le_bytes()));
+            std::fs::write(std::path::Path::new(&folder).join(format!("{name}.bmp")), file).unwrap();
+        });
+    }
+
+    fn v_back() -> u32 {
+        rgb(DARK.back.0).0
+    }
+
+    /// Draws every page and returns the texts on them.
+    fn pages(language: &str) -> Vec<String> {
+        let all = samples();
+        let mut texts = Vec::new();
+        for (size, dpi, full) in [("small", 96, None), ("large", 120, Some((1900, 1040)))] {
+            for mode in [1, 2] {
+                let mut v = view(mode, dpi, full);
+                let name = |page: &str| format!("{language}-{size}-{mode}-{page}");
+                let live = if v.wide { all.clone() } else { last_minute(&all).to_vec() };
+                v.samples = live.clone();
+                draw(&mut v, dpi, &name("live"));
+                v.page = Page::Checkup;
+                for look in 0..3 {
+                    v.look = look;
+                    v.set_slow_for_test(&all);
+                    draw(&mut v, dpi, &name(&format!("checkup{look}")));
+                }
+                v.page = Page::Settings;
+                for group in 0..4 {
+                    v.group = group;
+                    draw(&mut v, dpi, &name(&format!("settings{group}")));
+                }
+                v.samples = last_minute(&all).to_vec();
+                v.report = Some(analyze(&v.samples));
+                v.repeats = Some("3 times in the last 7 days.".into());
+                v.time = v.entries[6].time;
+                v.page = Page::History;
+                for list in 0..3 {
+                    v.set_list(list);
+                    draw(&mut v, dpi, &name(&format!("history{list}")));
+                }
+                v.page = Page::Report;
+                draw(&mut v, dpi, &name("report"));
+                v.report = Some(Report { cause: Cause::Unknown, verdict: Verdict::NotSure, ..analyze(&live) });
+                draw(&mut v, dpi, &name("unclear"));
+                (v.report, v.samples) = (Some(sudden_shutdown(0x116)), Vec::new());
+                draw(&mut v, dpi, &name("shutdown"));
+                v.page = Page::Welcome;
+                draw(&mut v, dpi, &name("welcome"));
+                (v.page, v.replaces) = (Page::Install, Some("1.3".into()));
+                draw(&mut v, dpi, &name("install"));
+                texts.append(&mut v.texts);
+            }
+        }
+        texts.sort();
+        texts.dedup();
+        texts
+    }
+
+    impl View {
+        /// Like `set_slow`, but without the files of this PC.
+        fn set_slow_for_test(&mut self, samples: &[Sample]) {
+            self.slow = slow::look(samples);
+        }
+    }
+
+    #[test]
+    fn every_page_is_drawn_and_translated() {
+        lang::choose(1);
+        pages("english");
+        lang::choose(2);
+        // Names, units and keys are the same in every language.
+        let same = [
+            "chrome", "my-game", "video-export", "Windows Defender", "Steam", "English", "Ctrl", "Alt", "W",
+        ];
+        let left: Vec<String> = pages("arabic")
+            .into_iter()
+            .filter(|text| {
+                let words = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
+                let unit = text.starts_with(|c: char| c.is_ascii_digit()) && words <= 3;
+                let version = text.starts_with("WhyLag? ") && words == 6;
+                let known = same.contains(&text.as_str()) || unit || version || words == 0;
+                // Sentences must have no English left, except names.
+                let shown = tr(text);
+                let inside = ["WhyLag", "NVIDIA", "GB", "SSD", "ms", "USB", "exe", "Esc", "0x116"];
+                let names = inside.iter().chain(&same).chain(&["C"]);
+                let rest = names.fold(shown, |t, name| t.replace(name, ""));
+                !known && rest.contains(|c: char| c.is_ascii_alphabetic())
+            })
+            .collect();
+        assert!(left.is_empty(), "not translated: {left:#?}");
+    }
+
+    #[test]
+    fn the_biggest_jump_is_not_what_is_always_high() {
+        let calm = |cpu| Sample { cpu, mem_total: 100, mem_avail: 40, dt: 1.0, ..Default::default() };
+        let mut list = vec![calm(3.0); 30];
+        assert_eq!(jump(&list), None);
+        list.push(calm(50.0));
+        assert_eq!(jump(&list), Some(("CPU", 50.0)));
+        assert_eq!(jump(&[]), None);
     }
 }

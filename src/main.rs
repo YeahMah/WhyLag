@@ -19,6 +19,7 @@ use whylag::{
     games,
     health::{self, Checkup},
     install::{self, Opened, version},
+    lang::{self, tr},
     log::{self, Entry},
     model::Sample,
     net::Net,
@@ -156,15 +157,21 @@ fn close_running() -> bool {
     false
 }
 
+/// A message in the chosen language.
+fn message(window: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let text: Vec<String> = text.split("\n\n").map(tr).collect();
+    let style = if lang::arabic() { style | MB_RTLREADING | MB_RIGHT } else { style };
+    unsafe { MessageBoxW(window, &HSTRING::from(text.join("\n\n")), w!("WhyLag?"), style) }
+}
+
 /// Started from the list of apps in Windows.
 fn uninstall(quiet: bool) {
-    let ask = |text, style| {
-        quiet || unsafe { MessageBoxW(None, text, w!("WhyLag?"), style | MB_ICONQUESTION) } == IDYES
-    };
-    if !ask(w!("Remove WhyLag? from this PC?"), MB_YESNO) {
+    lang::choose(Settings::load().language);
+    let ask = |text, style| quiet || message(None, text, style | MB_ICONQUESTION) == IDYES;
+    if !ask("Remove WhyLag? from this PC?", MB_YESNO) {
         return;
     }
-    let text = w!("Also delete your past freezes, games and settings?");
+    let text = "Also delete your past freezes, games and settings?";
     let data = !quiet && ask(text, MB_YESNO | MB_DEFBUTTON2);
     let done = if close_running() {
         install::uninstall(data).map_err(|e| e.to_string())
@@ -178,7 +185,7 @@ fn uninstall(quiet: bool) {
         Ok(()) => ("WhyLag? was removed.".to_string(), MB_ICONINFORMATION),
         Err(e) => (format!("WhyLag? could not be removed completely.\n\n{e}"), MB_ICONERROR),
     };
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("WhyLag?"), style) };
+    message(None, &text, style);
 }
 
 fn main() -> windows::core::Result<()> {
@@ -240,6 +247,7 @@ fn main() -> windows::core::Result<()> {
 
         settings::refresh_startup();
         let mut choices = Settings::load();
+        lang::choose(choices.language);
         let target = window.0 as isize;
         apps::start(move || {
             let _ = PostMessageW(Some(HWND(target as _)), WM_PROGRAM, WPARAM(0), LPARAM(0));
@@ -379,8 +387,8 @@ fn install_now(window: HWND) {
             let _ = unsafe { DestroyWindow(window) };
         }
         Err(e) => {
-            let text = HSTRING::from(format!("WhyLag? could not be installed.\n\n{e}"));
-            unsafe { MessageBoxW(Some(window), &text, w!("WhyLag?"), MB_ICONERROR) };
+            let text = format!("WhyLag? could not be installed.\n\n{e}");
+            message(Some(window), &text, MB_ICONERROR);
         }
     }
 }
@@ -645,8 +653,10 @@ fn tell(window: HWND, alert: &Alert) {
         dwInfoFlags: NIIF_USER | quiet | NIIF_RESPECT_QUIET_TIME,
         ..Default::default()
     };
-    copy_text(&mut data.szInfoTitle, &alert.title);
-    copy_text(&mut data.szInfo, &alert.text);
+    // The mark makes Windows start at the right, even when a name comes first.
+    let side = if lang::arabic() { "\u{200F}" } else { "" };
+    copy_text(&mut data.szInfoTitle, &format!("{side}{}", tr(&alert.title)));
+    copy_text(&mut data.szInfo, &format!("{side}{}", tr(&alert.text)));
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
@@ -771,9 +781,9 @@ fn act(window: HWND, action: Action) {
             return;
         }
         Action::ClearHistory => {
-            let text = w!("Delete all past freezes, their reports and games?");
+            let text = "Delete all past freezes, their reports and games?";
             let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
-            if unsafe { MessageBoxW(Some(window), text, w!("WhyLag?"), style) } == IDYES {
+            if message(Some(window), text, style) == IDYES {
                 log::clear();
                 games::clear();
             }
@@ -833,11 +843,13 @@ fn act(window: HWND, action: Action) {
                 match action {
                     Action::Mode(mode) => choices.mode = mode,
                     Action::Theme(theme) => choices.theme = theme,
+                    Action::Language(language) => choices.language = language,
                     Action::StutterMs(ms) => choices.stutter_ms = ms,
                     Action::Keep(days) => choices.keep_days = days,
                     _ => {}
                 }
                 choices.save();
+                lang::choose(choices.language);
                 app.net.set(choices.net);
                 app.stutter.set(choices.stutter, choices.stutter_ms);
                 *app.shared.lock().unwrap() = *choices;
@@ -847,6 +859,9 @@ fn act(window: HWND, action: Action) {
             });
         }
     }
+    if matches!(action, Action::Language(_)) {
+        tray(window, NIM_MODIFY);
+    }
     if with_app(|app| app.view.is_on(action)).flatten() != before {
         slide(window, action);
     }
@@ -855,13 +870,11 @@ fn act(window: HWND, action: Action) {
 
 /// Says what will be in the file, saves it, and shows it in its folder.
 fn export_now(window: HWND) {
-    let text = w!(
-        "This saves one file on your desktop. WhyLag? sends nothing, you decide who gets it.\n\n\
+    let text = "This saves one file on your desktop. WhyLag? sends nothing, you decide who gets it.\n\n\
          In it: past freezes and their reports, games, names of programs, and your processor, \
-         memory, graphics card and Windows version.\n\nSave it?"
-    );
+         memory, graphics card and Windows version.\n\nSave it?";
     let style = MB_YESNO | MB_ICONQUESTION;
-    if unsafe { MessageBoxW(Some(window), text, w!("WhyLag?"), style) } != IDYES {
+    if message(Some(window), text, style) != IDYES {
         return;
     }
     match export::save() {
@@ -871,8 +884,7 @@ fn export_now(window: HWND) {
             let _ = std::process::Command::new("explorer.exe").raw_arg(select).spawn();
         }
         Err(e) => {
-            let text = HSTRING::from(format!("The file could not be saved.\n\n{e}"));
-            unsafe { MessageBoxW(Some(window), &text, w!("WhyLag?"), MB_ICONERROR) };
+            message(Some(window), &format!("The file could not be saved.\n\n{e}"), MB_ICONERROR);
         }
     }
 }
@@ -1083,7 +1095,7 @@ fn tray(window: HWND, change: NOTIFY_ICON_MESSAGE) {
     let (shortcut, unseen) =
         with_app(|app| (app.view.settings.shortcut(), app.unseen)).unwrap_or_default();
     let news = if unseen { ": noticed a freeze" } else { "" };
-    copy_text(&mut data.szTip, &format!("WhyLag? ({shortcut}){news}"));
+    copy_text(&mut data.szTip, &tr(&format!("WhyLag? ({shortcut}){news}")));
     let icon = if unseen { 2 } else { 1 };
     unsafe {
         if let Ok(module) = GetModuleHandleW(None) {
@@ -1105,14 +1117,15 @@ fn tray(window: HWND, change: NOTIFY_ICON_MESSAGE) {
 fn tray_menu(window: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("What just happened?"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_LIVE, w!("Live readings"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, &HSTRING::from(tr("What just happened?")));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_LIVE, &HSTRING::from(tr("Live readings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, &HSTRING::from(tr("Exit")));
+        let side = if lang::arabic() { TPM_LAYOUTRTL } else { Default::default() };
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         let _ = SetForegroundWindow(window); // so a click elsewhere closes the menu
-        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, at.x, at.y, None, window, None);
+        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | side, at.x, at.y, None, window, None);
         let _ = DestroyMenu(menu);
     }
 }

@@ -11,6 +11,7 @@ pub mod gpu;
 pub mod health;
 pub mod heat;
 pub mod install;
+pub mod lang;
 pub mod log;
 pub mod model;
 pub mod names;

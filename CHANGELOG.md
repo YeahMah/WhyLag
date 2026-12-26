@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4
+
+- Arabic, from right to left. Choose it under Settings, General, Language. Auto follows Windows.
+  Saved files and exports stay in English, and old reports are translated too.
+- Checkup on a large screen shows the last 30 days: freezes, full memory and a busy processor.
+- "Not sure" is now "No clear cause", together with the part that jumped the most.
+- Heat and ping charts are smaller while they are calm, and charts with trouble get more room.
+
 ## 1.3.1
 
 - One very long entry no longer hides the other programs that start with Windows.

@@ -1,5 +1,5 @@
 //! Turns the last minute of readings into an answer. A program is named only
-//! when it clearly stands out; otherwise the answer is "Not sure".
+//! when it clearly stands out; otherwise it says that there is no clear cause.
 
 use crate::{
     events::{Event, Kind},
@@ -141,8 +141,8 @@ impl Report {
         match &self.verdict {
             Verdict::Culprit(name, c) => (Some("Likely culprit"), name, Some(c.text())),
             Verdict::Froze(name) if self.closed => (Some("Froze, then closed"), name, None),
-            Verdict::Froze(name) => (Some("Froze"), name, Some("Not sure why")),
-            Verdict::Stuttered(name) => (Some("Stuttered"), name, Some("Not sure why")),
+            Verdict::Froze(name) => (Some("Froze"), name, Some("No clear cause")),
+            Verdict::Stuttered(name) => (Some("Stuttered"), name, Some("No clear cause")),
             Verdict::Crashed(name) => (Some("Crashed"), name, None),
             Verdict::Nothing => (None, "No freeze noticed", None),
             Verdict::NotSure => match self.cause.headline() {
@@ -152,9 +152,9 @@ impl Report {
                 }
                 // Nothing in particular froze, but there was a freeze.
                 None if self.lasted > 0.0 => {
-                    (Some("Froze"), "The whole PC", Some("Not sure why"))
+                    (Some("Froze"), "The whole PC", Some("No clear cause"))
                 }
-                None => (None, "Not sure", None),
+                None => (None, "No clear cause", None),
             },
         }
     }
@@ -1433,7 +1433,7 @@ mod tests {
         }));
         assert_eq!(r.title().1, "The CPU was too busy");
         let r = analyze(&minute(|i, s| s.dt = if i == 57 { 7.0 } else { 1.0 }));
-        assert_eq!(r.title(), (Some("Froze"), "The whole PC", Some("Not sure why")));
+        assert_eq!(r.title(), (Some("Froze"), "The whole PC", Some("No clear cause")));
         assert!(sudden_shutdown(0x116).details[0].contains("0x116"));
         assert_eq!(sudden_shutdown(0).title().1, "The PC shut down suddenly");
         assert_eq!(Cause::from_text("Internet"), Some(Cause::Network));

@@ -25,6 +25,8 @@ pub struct Settings {
     pub top: bool,
     /// 0 follows Windows, 1 is light, 2 is dark.
     pub theme: u32,
+    /// 0 follows Windows, 1 is English, 2 is Arabic.
+    pub language: u32,
     /// Shorter hitches do not count.
     pub stutter_ms: u32,
     /// Notices make a sound.
@@ -63,6 +65,7 @@ impl Default for Settings {
             stutter: true,
             top: true,
             theme: 0,
+            language: 0,
             stutter_ms: 100,
             sound: false,
             warn_memory: true,
@@ -104,6 +107,7 @@ impl Settings {
             ("stutter", self.stutter as u32),
             ("on_top", self.top as u32),
             ("theme", self.theme),
+            ("language", self.language),
             ("stutter_ms", self.stutter_ms),
             ("sound", self.sound as u32),
             ("warn_memory", self.warn_memory as u32),
@@ -134,6 +138,7 @@ impl Settings {
                 "stutter" => s.stutter = value != 0,
                 "on_top" => s.top = value != 0,
                 "theme" => s.theme = value,
+                "language" => s.language = value.min(2),
                 "stutter_ms" => s.stutter_ms = value.clamp(100, 1000),
                 "sound" => s.sound = value != 0,
                 "warn_memory" => s.warn_memory = value != 0,
@@ -257,6 +262,7 @@ mod tests {
             stutter: false,
             top: false,
             theme: 2,
+            language: 2,
             stutter_ms: 250,
             sound: true,
             warn_memory: false,

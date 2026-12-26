@@ -50,7 +50,7 @@ impl Entry {
             Some(headline) => headline.into(),
             // Without a program it only notices when everything stood still.
             None if self.auto => "The whole PC".into(),
-            None => "Not sure".into(),
+            None => "No clear cause".into(),
         }
     }
 
