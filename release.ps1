@@ -1,6 +1,11 @@
-# Tests, builds and copies the finished program to dist\WhyLag.exe.
+# Tests, builds and copies the finished program to dist\WhyLag-<version>.exe.
+# The version comes from Cargo.toml. Raise it for every update.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+$version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+$program = "dist\WhyLag-$version.exe"
+if (-not $version) { throw "No version in Cargo.toml." }
+if (Test-Path $program) { throw "$program already exists. Raise the version in Cargo.toml first." }
 # Windows' linker fails on very long paths, so build in a short one.
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:TEMP "whylag-build" }
 # Keep this PC's folder and user names out of the program.
@@ -15,5 +20,5 @@ if ($LASTEXITCODE) { exit 1 }
 cargo build --release --bins --locked
 if ($LASTEXITCODE) { exit 1 }
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\whylag.exe") dist\WhyLag.exe -Force
-Write-Host "Ready: dist\WhyLag.exe"
+Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\whylag.exe") $program
+Write-Host "Ready: $program"

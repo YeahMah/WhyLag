@@ -353,6 +353,9 @@ impl View {
                     Confidence::Low => "Low confidence",
                 }),
             ),
+            Verdict::Froze(name) if report.closed => {
+                (Some("Froze, then closed"), name.as_str(), None)
+            }
             Verdict::Froze(name) => (Some("Froze"), name.as_str(), Some("Not sure why")),
             Verdict::NotSure => (None, "Not sure", None),
         };

@@ -113,6 +113,8 @@ pub struct Sampler {
     last_cpu: (u64, u64),
     cores: u32,
     front: Option<Arc<str>>,
+    /// The process that last stopped responding: PID, start time and name.
+    last_hung: Option<(u32, i64, Arc<str>)>,
     gpu: Gpu,
     net: Net,
     ghost: Option<unsafe extern "system" fn(HWND) -> HWND>,
@@ -138,6 +140,7 @@ impl Sampler {
             last_cpu: (0, 0),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
             front: None,
+            last_hung: None,
             gpu: Gpu::start(),
             net,
             ghost,
@@ -185,6 +188,7 @@ impl Sampler {
 
         if self.query_processes() {
             self.read_processes(&mut out, total_delta);
+            out.closed = self.hung_closed();
         }
         out.disk = self.disks.sample();
         out.net = self.net.latest();
@@ -308,6 +312,20 @@ impl Sampler {
         });
     }
 
+    /// Names the program that stopped responding once its process is gone.
+    fn hung_closed(&mut self) -> Option<Arc<str>> {
+        let (pid, create_time, _) = self.last_hung.as_ref()?;
+        // Windows reuses PIDs, so the start time has to match too.
+        if self
+            .seen
+            .get(pid)
+            .is_some_and(|s| s.create_time == *create_time)
+        {
+            return None;
+        }
+        self.last_hung.take().map(|(_, _, name)| name)
+    }
+
     fn look_at_front(&mut self, out: &mut Sample) {
         unsafe {
             let mut window = GetForegroundWindow();
@@ -331,6 +349,9 @@ impl Sampler {
                 self.front = self.seen.get(&pid).map(|s| s.name.clone());
                 if ghost || IsHungAppWindow(window).as_bool() {
                     out.hung = self.front.clone();
+                    if let Some(s) = self.seen.get(&pid) {
+                        self.last_hung = Some((pid, s.create_time, s.name.clone()));
+                    }
                 }
             }
             out.front = self.front.clone();

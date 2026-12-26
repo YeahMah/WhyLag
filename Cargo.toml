@@ -1,6 +1,6 @@
 [package]
 name = "whylag"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Press Ctrl+Alt+W after a freeze to see what caused it."
 publish = false

@@ -69,6 +69,8 @@ pub struct Report {
     pub details: Vec<String>,
     /// One thing the user could try.
     pub tip: Option<String>,
+    /// The frozen program closed during the freeze or right after it.
+    pub closed: bool,
 }
 
 /// Less history than this proves nothing.
@@ -81,6 +83,8 @@ pub const STALL: f64 = 3.0;
 const RECENT: f64 = 20.0;
 /// Windows needs about 5 s to call a program hung, so look back further.
 const HUNG_LOOKBACK: f64 = 8.0;
+/// Closing this soon after a freeze has something to do with it.
+const CLOSED_AFTER: f64 = 10.0;
 
 const CPU_FULL: f64 = 90.0;
 const COMMIT_FULL: f64 = 0.95;
@@ -106,6 +110,7 @@ pub fn analyze(samples: &[Sample]) -> Report {
             verdict: Verdict::NotSure,
             cause: Cause::Unknown,
             tip: None,
+            closed: false,
             details: vec!["WhyLag just started and has not seen enough yet.".into()],
         };
     };
@@ -149,8 +154,19 @@ pub fn analyze(samples: &[Sample]) -> Report {
 
     let mut details = Vec::new();
     let frozen = hung.and_then(|e| e[e.len() - 1].hung.clone());
+    let closed = hung.is_some_and(|e| {
+        let end = e[e.len() - 1].t;
+        samples
+            .iter()
+            .filter(|s| (0.0..=CLOSED_AFTER).contains(&(s.t - end)))
+            .any(|s| s.closed.is_some() && s.closed == frozen)
+    });
     if let (Some(name), Some(e)) = (&frozen, hung) {
-        details.push(format!("{name} stopped responding{}.", ago(e, last.t)));
+        let then = if closed { " and then closed" } else { "" };
+        details.push(format!(
+            "{name} stopped responding{then}{}.",
+            ago(e, last.t)
+        ));
     }
     if let Some(e) = stall {
         details.push(format!(
@@ -190,6 +206,16 @@ pub fn analyze(samples: &[Sample]) -> Report {
             format!("Give {name} a minute. If it stays frozen, close it in Task Manager.")
         });
     }
+    // Waiting for a program that is gone, or closing it, makes no sense.
+    if let (true, Some(name)) = (closed, &frozen)
+        && !part_of_windows(name)
+        && culprit.as_ref().is_none_or(|(who, _)| **who == **name)
+    {
+        tip = Some(format!(
+            "Nothing, if you were closing {name}: programs can freeze for a moment while \
+             they close. If you were still using it, open it again and see if it comes back."
+        ));
+    }
     let verdict = match (culprit, frozen) {
         (Some((name, confidence)), _) => Verdict::Culprit(name, confidence),
         (None, Some(name)) => Verdict::Froze(name.to_string()),
@@ -200,6 +226,7 @@ pub fn analyze(samples: &[Sample]) -> Report {
         cause,
         details,
         tip,
+        closed,
     }
 }
 
@@ -753,6 +780,56 @@ mod tests {
             }
         }));
         assert_eq!(r.verdict, Verdict::Froze("game.exe".into()));
+    }
+
+    #[test]
+    fn a_program_that_froze_while_closing_needs_no_help() {
+        let run = |gone: usize, name: &'static str| {
+            analyze(&minute(|i, s| {
+                if (30..38).contains(&i) {
+                    s.hung = Some("game.exe".into());
+                }
+                if i == gone {
+                    s.closed = Some(name.into());
+                }
+            }))
+        };
+        for gone in [38, 41] {
+            let r = run(gone, "game.exe");
+            assert_eq!(r.verdict, Verdict::Froze("game.exe".into()));
+            assert!(r.closed);
+            assert!(r.details[0].starts_with("game.exe stopped responding and then closed, "));
+            assert!(r.tip.unwrap().starts_with("Nothing, if you were closing"));
+        }
+        // Closed much later, or something else closed: not related.
+        for r in [run(55, "game.exe"), run(38, "other.exe")] {
+            assert!(!r.closed);
+            assert!(r.tip.unwrap().contains("Task Manager"));
+        }
+    }
+
+    #[test]
+    fn a_closed_program_does_not_hide_the_one_starving_it() {
+        let run = |hog: &'static str| {
+            analyze(&minute(|i, s| {
+                if (45..56).contains(&i) {
+                    s.cpu = 100.0;
+                    s.top_cpu = uses(&[(hog, 95.0)]);
+                }
+                if (50..56).contains(&i) {
+                    s.hung = Some("game.exe".into());
+                }
+                if i == 56 {
+                    s.closed = Some("game.exe".into());
+                }
+            }))
+        };
+        let r = run("hog.exe");
+        assert_eq!(r.verdict, culprit("hog.exe", Confidence::High));
+        assert!(r.tip.unwrap().contains("hog.exe"));
+        let r = run("game.exe");
+        assert_eq!(r.verdict, culprit("game.exe", Confidence::High));
+        assert!(r.tip.unwrap().starts_with("Nothing, if you were closing"));
     }
 
     #[test]

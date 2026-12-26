@@ -18,7 +18,7 @@ It does not look at temperature, so freezes caused by heat show up as "Not sure"
 
 ## Use
 
-Run `dist/WhyLag.exe` (Windows 11, 64-bit). It stays next to the clock.
+Run the newest `dist/WhyLag-<version>.exe` (Windows 11, 64-bit). It stays next to the clock.
 Run it again to see the live readings, past freezes and settings, where you can
 also make it start with Windows or exit it.
 
@@ -29,6 +29,9 @@ Needs Rust with the MSVC tools.
 ```powershell
 powershell -ExecutionPolicy Bypass -File release.ps1
 ```
+
+Raise the version in `Cargo.toml` for every update. Each build keeps its own number in
+`dist`, and `CHANGELOG.md` says what changed.
 
 | File | What it does |
 |---|---|

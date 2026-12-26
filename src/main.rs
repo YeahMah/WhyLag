@@ -50,7 +50,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 const CLASS: PCWSTR = w!("WhyLagWindow");
@@ -111,7 +111,7 @@ fn main() -> windows::core::Result<()> {
         let window = CreateWindowExW(
             WS_EX_TOPMOST,
             CLASS,
-            w!("WhyLag"),
+            &HSTRING::from(concat!("WhyLag ", env!("CARGO_PKG_VERSION"))),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

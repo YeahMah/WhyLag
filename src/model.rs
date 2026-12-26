@@ -83,6 +83,8 @@ pub struct Sample {
     pub front: Option<Arc<str>>,
     /// The program in front, if Windows says it is not responding.
     pub hung: Option<Arc<str>>,
+    /// The program that last stopped responding, once: when its process is gone.
+    pub closed: Option<Arc<str>>,
 }
 
 impl Sample {
