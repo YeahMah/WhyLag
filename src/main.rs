@@ -77,6 +77,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const LIVE_TIMER: usize = 1;
 /// Runs only while a notice waits for the user to leave the game.
 const NOTICE_TIMER: usize = 2;
+/// Runs only while a switch slides.
+const SLIDE_TIMER: usize = 3;
 
 struct App {
     history: sampler::History,
@@ -361,7 +363,19 @@ fn copy(window: HWND, text: &str) -> bool {
     }
 }
 
+/// Slides the switch, unless animations are turned off in Windows.
+fn slide(window: HWND, action: Action) {
+    let mut animate = windows::core::BOOL(1);
+    let (ask, to) = (SPI_GETCLIENTAREAANIMATION, &mut animate as *mut _ as _);
+    let _ = unsafe { SystemParametersInfoW(ask, 0, Some(to), Default::default()) };
+    if animate.as_bool() {
+        with_app(|app| app.view.slide(action));
+        unsafe { SetTimer(Some(window), SLIDE_TIMER, 10, None) };
+    }
+}
+
 fn act(window: HWND, action: Action) {
+    let before = with_app(|app| app.view.is_on(action)).flatten();
     match action {
         Action::Live => return open(window, Page::Live),
         Action::History => return open(window, Page::History),
@@ -409,6 +423,9 @@ fn act(window: HWND, action: Action) {
                 app.auto.store(choices.auto, Ordering::Relaxed);
             });
         }
+    }
+    if with_app(|app| app.view.is_on(action)).flatten() != before {
+        slide(window, action);
     }
     present(window);
 }
@@ -602,6 +619,12 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         WM_TIMER if w.0 == LIVE_TIMER => {
             with_app(|app| app.view.samples = app.samples());
             fit(window);
+            redraw(window);
+        }
+        WM_TIMER if w.0 == SLIDE_TIMER => {
+            if with_app(|app| app.view.still_sliding()) != Some(true) {
+                let _ = unsafe { KillTimer(Some(window), SLIDE_TIMER) };
+            }
             redraw(window);
         }
         WM_FROZE => froze(window, w.0 != 0, l.0 as u64),

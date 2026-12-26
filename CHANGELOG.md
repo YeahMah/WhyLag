@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- A new look: sliding switches, rounded cards, icons and clearer tabs.
+- Shorter explanations in Settings, and the shortcut is shown as keys.
+- Says when the notice after a freeze needs another setting to work.
+
 ## 0.5.0
 
 - Notices short stutters in games, not only long freezes. It can be turned off.

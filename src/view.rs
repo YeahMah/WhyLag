@@ -1,5 +1,6 @@
 //! Draws the window. Nothing here runs while the window is hidden.
 
+use std::time::{Duration, Instant};
 use whylag::{
     analyze::{Report, Verdict, frozen_times},
     log::{self, Entry},
@@ -59,10 +60,26 @@ struct Theme {
     hot: COLORREF,
     /// Behind the bars while something was frozen.
     mark: COLORREF,
+    card: COLORREF,
+    /// Behind the tabs.
+    track: COLORREF,
+    /// The open tab and the keys of the shortcut.
+    raised: COLORREF,
+    /// A switch that is off.
+    off: COLORREF,
 }
 
 const fn rgb(hex: u32) -> COLORREF {
     COLORREF((hex & 0xFF) << 16 | hex & 0xFF00 | hex >> 16)
+}
+
+/// A color between two others: 0 is the first, 1 the second.
+fn mix(from: COLORREF, to: COLORREF, part: f32) -> COLORREF {
+    let channel = |shift: u32| {
+        let (a, b) = ((from.0 >> shift & 0xFF) as f32, (to.0 >> shift & 0xFF) as f32);
+        ((a + (b - a) * part).round() as u32) << shift
+    };
+    COLORREF(channel(0) | channel(8) | channel(16))
 }
 
 const DARK: Theme = Theme {
@@ -75,6 +92,10 @@ const DARK: Theme = Theme {
     accent: rgb(0xF59A1E),
     hot: rgb(0xF87171),
     mark: rgb(0x4A3216),
+    card: rgb(0x27272B),
+    track: rgb(0x27272B),
+    raised: rgb(0x3F3F46),
+    off: rgb(0x62626C),
 };
 const LIGHT: Theme = Theme {
     back: rgb(0xFFFFFF),
@@ -86,10 +107,29 @@ const LIGHT: Theme = Theme {
     accent: rgb(0xA85B00),
     hot: rgb(0xD92D20),
     mark: rgb(0xFCE4C4),
+    card: rgb(0xF4F4F5),
+    track: rgb(0xE8E8EB),
+    raised: rgb(0xFFFFFF),
+    off: rgb(0x8A8A93),
 };
 
 const WIDTH: i32 = 460;
 const PAD: i32 = 28;
+/// Where cards begin, and the space inside them.
+const EDGE: i32 = 18;
+const INSIDE: i32 = 16;
+/// How long a switch takes to slide.
+const SLIDE: Duration = Duration::from_millis(160);
+
+/// Symbols in the icon font of Windows 11.
+mod icon {
+    pub const POWER: &str = "\u{E7E8}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const STOPWATCH: &str = "\u{E916}";
+    pub const BELL: &str = "\u{EA8F}";
+    pub const KEYBOARD: &str = "\u{E765}";
+}
 /// Readings at or above this are drawn in the warning color.
 const HOT: f64 = 90.0;
 
@@ -122,6 +162,8 @@ pub struct View {
     cursor: Option<i32>,
     hover: Option<Action>,
     focus: Option<Action>,
+    /// The switch that is sliding, and since when.
+    sliding: Option<(Action, Instant)>,
 }
 
 impl View {
@@ -145,6 +187,7 @@ impl View {
             cursor: None,
             hover: None,
             focus: None,
+            sliding: None,
         }
     }
 
@@ -240,6 +283,40 @@ impl View {
         rows
     }
 
+    /// Whether a switch is on. None for everything that is not a switch.
+    pub fn is_on(&self, action: Action) -> Option<bool> {
+        Some(match action {
+            Action::ToggleStartup => self.startup,
+            Action::ToggleNet => self.settings.net,
+            Action::ToggleAuto => self.settings.auto,
+            Action::ToggleNotify => self.settings.notify,
+            Action::ToggleStutter => self.settings.stutter,
+            _ => return None,
+        })
+    }
+
+    pub fn slide(&mut self, action: Action) {
+        self.sliding = Some((action, Instant::now()));
+    }
+
+    /// False once the switch has arrived.
+    pub fn still_sliding(&mut self) -> bool {
+        self.sliding = self.sliding.filter(|s| s.1.elapsed() < SLIDE);
+        self.sliding.is_some()
+    }
+
+    /// Where the knob of a switch is: 0 is off, 1 is on.
+    fn knob(&self, action: Action) -> f32 {
+        let done = match self.sliding {
+            Some((a, since)) if a == action => {
+                (since.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0)
+            }
+            _ => 1.0,
+        };
+        let eased = 1.0 - (1.0 - done).powi(3);
+        if self.is_on(action) == Some(true) { eased } else { 1.0 - eased }
+    }
+
     pub fn focused(&self) -> Option<Action> {
         self.focus
     }
@@ -300,9 +377,29 @@ impl View {
             let (width, height) = self.measure(GetDpiForWindow(window));
             // Draw off screen and copy once, so nothing flickers.
             let dc = CreateCompatibleDC(Some(screen));
-            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // the first row is the top one
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(dc);
+                let _ = EndPaint(window, &ps);
+                return;
+            };
             let old = SelectObject(dc, bitmap.into());
             let mut pen = Pen::new(dc, GetDpiForWindow(window), self.theme(), true);
+            // SAFETY: the bitmap has this many pixels and is deleted after the pen.
+            pen.pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
+            pen.stride = width;
             pen.cursor = self.cursor;
             pen.fill(
                 RECT {
@@ -348,16 +445,32 @@ impl View {
     }
 
     fn tabs(&self, p: &mut Pen) {
-        let mut x = p.px(PAD);
-        for (name, action, page) in [
+        let (left, right) = (p.px(EDGE), p.px(WIDTH - EDGE));
+        let r = RECT {
+            left,
+            top: p.y,
+            right,
+            bottom: p.y + p.px(36),
+        };
+        p.round(r, 10, p.theme.track);
+        let tabs = [
             ("Live", Action::Live, Page::Live),
             ("History", Action::History, Page::History),
             ("Settings", Action::Settings, Page::Settings),
-        ] {
-            x = p.tab(x, name, action, self.page == page, self.state(action)) + p.px(22);
+        ];
+        let gap = p.px(3);
+        let width = (right - left - gap * 2) / tabs.len() as i32;
+        for (i, (name, action, page)) in tabs.into_iter().enumerate() {
+            let left = left + gap + width * i as i32;
+            let r = RECT {
+                left,
+                top: r.top + gap,
+                right: left + width,
+                bottom: r.bottom - gap,
+            };
+            p.tab(r, name, action, self.page == page, self.state(action));
         }
-        p.space(30);
-        p.line();
+        p.y = r.bottom;
     }
 
     fn live(&self, p: &mut Pen) {
@@ -464,19 +577,22 @@ impl View {
         };
         p.text(&text, 15, false, p.theme.soft);
         p.space(18);
-        for e in self.entries.iter().rev().take(SHOWN) {
-            let name = if e.name.is_empty() {
-                "Not sure"
-            } else {
-                &e.name
-            };
-            let how = if e.auto { ", noticed by WhyLag" } else { "" };
-            let open = Action::Open(e.time);
-            let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
-            p.entry(name, &format!("{}{how}", e.cause.text()), &when(e.time), open);
-        }
         if !self.entries.is_empty() {
-            p.space(8);
+            p.card(|p| {
+                p.space(10);
+                for e in self.entries.iter().rev().take(SHOWN) {
+                    let name = if e.name.is_empty() {
+                        "Not sure"
+                    } else {
+                        &e.name
+                    };
+                    let how = if e.auto { ", noticed by WhyLag" } else { "" };
+                    let open = Action::Open(e.time);
+                    let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
+                    p.entry(name, &format!("{}{how}", e.cause.text()), &when(e.time), open);
+                }
+            });
+            p.space(14);
             let action = Action::ClearHistory;
             p.button("Clear history", action, self.state(action));
             p.space(12);
@@ -491,71 +607,73 @@ impl View {
 
     fn settings(&self, p: &mut Pen) {
         p.text("Settings", 26, true, p.theme.text);
-        p.space(18);
-        let mut toggle = |name, about, on, action| {
-            p.option(
-                name,
-                about,
-                if on { "On" } else { "Off" },
-                on,
-                action,
-                self.state(action),
-            );
-        };
-        toggle(
-            "Start with Windows",
-            "Starts quietly, without opening this window.",
-            self.startup,
-            Action::ToggleStartup,
-        );
-        toggle(
-            "Check the internet",
-            "Sends a tiny ping to your router and to 1.1.1.1 every 2 seconds. Nothing else is sent.",
-            self.settings.net,
-            Action::ToggleNet,
-        );
-        toggle(
-            "Notice freezes by itself",
-            "Adds them to History without interrupting you.",
-            self.settings.auto,
-            Action::ToggleAuto,
-        );
-        toggle(
-            "Notice short stutters",
-            "Sends the game in front an empty message and times the answer. Changes nothing in it.",
-            self.settings.stutter,
-            Action::ToggleStutter,
-        );
-        toggle(
-            "Tell me after a freeze",
-            "Shows a small notice once you are out of the game. Needs \"Notice freezes\".",
-            self.settings.notify,
-            Action::ToggleNotify,
-        );
-        let shortcut = self.settings.shortcut();
-        let (about, value) = if self.capturing {
-            (
-                "Press the new keys now, with Ctrl or Alt. Esc cancels.",
-                "Press keys",
-            )
-        } else if self.shortcut_ok {
-            ("Click to change it.", shortcut.as_str())
+        p.space(14);
+        let notice = if self.settings.auto {
+            "A small notice once you left the game."
         } else {
+            "Works only with \"Notice freezes by itself\"."
+        };
+        let switches = [
             (
-                "Another program uses these keys. Click to choose others.",
-                shortcut.as_str(),
-            )
+                icon::POWER,
+                "Start with Windows",
+                "Starts quietly, without this window.",
+                Action::ToggleStartup,
+            ),
+            (
+                icon::GLOBE,
+                "Check the internet",
+                "Only pings your router and 1.1.1.1.",
+                Action::ToggleNet,
+            ),
+            (
+                icon::PAUSE,
+                "Notice freezes by itself",
+                "Adds them to History quietly.",
+                Action::ToggleAuto,
+            ),
+            (
+                icon::STOPWATCH,
+                "Notice short stutters",
+                "Times the game, changes nothing in it.",
+                Action::ToggleStutter,
+            ),
+            (icon::BELL, "Tell me after a freeze", notice, Action::ToggleNotify),
+        ];
+        p.card(|p| {
+            for (i, (icon, name, about, action)) in switches.into_iter().enumerate() {
+                if i > 0 {
+                    p.divider();
+                }
+                let width = p.px(44);
+                p.option(icon, name, about, width, |p, r| {
+                    p.switch(r, self.knob(action), action, self.state(action));
+                });
+            }
+        });
+        p.space(12);
+
+        let shortcut = self.settings.shortcut();
+        let about = if self.capturing {
+            "Press the new keys now, with Ctrl or Alt. Esc cancels."
+        } else if self.shortcut_ok {
+            "Click the keys to change them."
+        } else {
+            "Another program uses these keys. Click to choose others."
+        };
+        let keys: Vec<&str> = if self.capturing {
+            vec!["Press keys"]
+        } else {
+            shortcut.split('+').collect()
         };
         let action = Action::ChangeShortcut;
-        p.option(
-            "Shortcut",
-            about,
-            value,
-            self.capturing,
-            action,
-            self.state(action),
-        );
-        p.space(4);
+        p.card(|p| {
+            let width = p.keys_width(&keys);
+            p.option(icon::KEYBOARD, "Shortcut", about, width, |p, r| {
+                p.keys(r, &keys, self.capturing, action, self.state(action));
+            });
+        });
+        p.space(16);
         let action = Action::Exit;
         p.button("Exit WhyLag", action, self.state(action));
         p.space(12);
@@ -679,25 +797,37 @@ fn local(unix: u64) -> (&'static str, SYSTEMTIME) {
     (month, t)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Face {
+    Normal,
+    Bold,
+    Icons,
+}
+
 /// Draws from top to bottom, or only measures when `draw` is false.
-struct Pen {
+struct Pen<'a> {
     dc: HDC,
+    /// The bitmap being drawn on, row by row. Empty when only measuring.
+    pixels: &'a mut [u32],
+    stride: i32,
     dpi: i32,
     theme: &'static Theme,
     draw: bool,
     y: i32,
-    fonts: Vec<(i32, bool, HFONT)>,
+    fonts: Vec<(i32, Face, HFONT)>,
     original: Option<HGDIOBJ>,
     buttons: Vec<(RECT, Action)>,
     charts: Charts,
     cursor: Option<i32>,
 }
 
-impl Pen {
+impl Pen<'_> {
     fn new(dc: HDC, dpi: u32, theme: &'static Theme, draw: bool) -> Self {
         unsafe { SetBkMode(dc, TRANSPARENT) };
         Self {
             dc,
+            pixels: &mut [],
+            stride: 0,
             dpi: dpi as i32,
             theme,
             draw,
@@ -727,11 +857,100 @@ impl Pen {
         }
     }
 
+    /// A filled box with smooth round corners.
+    fn round(&mut self, r: RECT, radius: i32, color: COLORREF) {
+        self.shape(r, self.px(radius) as f32, None, color);
+    }
+
+    /// GDI has no smooth edges, so this blends the edge pixels itself. With
+    /// `border` it draws only a line of that width along the inside.
+    fn shape(&mut self, r: RECT, radius: f32, border: Option<f32>, color: COLORREF) {
+        if self.pixels.is_empty() {
+            return;
+        }
+        let _ = unsafe { GdiFlush() }; // GDI must be done before touching the pixels
+        let half = ((r.right - r.left) as f32 / 2.0, (r.bottom - r.top) as f32 / 2.0);
+        let center = (r.left as f32 + half.0, r.top as f32 + half.1);
+        let radius = radius.min(half.0).min(half.1);
+        let rows = self.pixels.len() as i32 / self.stride;
+        // Bitmaps keep red and blue the other way around.
+        let color = COLORREF(rgb(color.0).0);
+        let (from, to) = (r.left.max(0), r.right.min(self.stride));
+        let corner = radius.ceil() as i32;
+        for y in r.top.max(0)..r.bottom.min(rows) {
+            // Only the corners need blending. The rest is filled at once.
+            let mut solid = to..to;
+            if border.is_none() {
+                let straight = (r.top + corner..r.bottom - corner).contains(&y);
+                let inset = if straight { 0 } else { corner };
+                let start = (r.left + inset).clamp(from, to.max(from));
+                solid = start..(r.right - inset).clamp(start, to.max(start));
+                let row = y * self.stride;
+                let cells = (row + solid.start) as usize..(row + solid.end) as usize;
+                self.pixels[cells].fill(color.0);
+            }
+            for x in (from..solid.start).chain(solid.end..to) {
+                // Distance from the edge of the shape, negative inside.
+                let dx = (x as f32 + 0.5 - center.0).abs() - half.0 + radius;
+                let dy = (y as f32 + 0.5 - center.1).abs() - half.1 + radius;
+                let mut away = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+                if let Some(width) = border {
+                    away = away.max(-width - away);
+                }
+                let cover = (0.5 - away).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let pixel = &mut self.pixels[(y * self.stride + x) as usize];
+                    *pixel = mix(COLORREF(*pixel), color, cover).0;
+                }
+            }
+        }
+    }
+
+    /// Draws a card behind whatever `content` draws.
+    fn card(&mut self, content: impl Fn(&mut Self)) {
+        let top = self.y;
+        if self.draw {
+            // Measure first, because the card has to be behind its content.
+            let buttons = self.buttons.len();
+            let pixels = std::mem::take(&mut self.pixels);
+            self.draw = false;
+            content(self);
+            self.draw = true;
+            self.pixels = pixels;
+            self.buttons.truncate(buttons);
+            let r = RECT {
+                left: self.px(EDGE),
+                top,
+                right: self.px(WIDTH - EDGE),
+                bottom: self.y,
+            };
+            self.round(r, 12, self.theme.card);
+            self.y = top;
+        }
+        content(self);
+    }
+
+    /// A thin line between two rows of a card.
+    fn divider(&mut self) {
+        let r = RECT {
+            left: self.px(EDGE + INSIDE + 34),
+            top: self.y,
+            right: self.px(WIDTH - EDGE),
+            bottom: self.y + self.px(1).max(1),
+        };
+        self.fill(r, self.theme.line);
+        self.y = r.bottom;
+    }
+
     fn font(&mut self, size: i32, bold: bool, color: COLORREF) {
+        self.face(size, if bold { Face::Bold } else { Face::Normal }, color);
+    }
+
+    fn face(&mut self, size: i32, face: Face, color: COLORREF) {
         let known = self
             .fonts
             .iter()
-            .find(|f| (f.0, f.1) == (size, bold))
+            .find(|f| (f.0, f.1) == (size, face))
             .map(|f| f.2);
         let font = known.unwrap_or_else(|| {
             let font = unsafe {
@@ -740,7 +959,7 @@ impl Pen {
                     0,
                     0,
                     0,
-                    if bold { FW_SEMIBOLD } else { FW_NORMAL }.0 as i32,
+                    if face == Face::Bold { FW_SEMIBOLD } else { FW_NORMAL }.0 as i32,
                     0,
                     0,
                     0,
@@ -749,10 +968,10 @@ impl Pen {
                     CLIP_DEFAULT_PRECIS,
                     CLEARTYPE_QUALITY,
                     0,
-                    w!("Segoe UI"),
+                    if face == Face::Icons { w!("Segoe Fluent Icons") } else { w!("Segoe UI") },
                 )
             };
-            self.fonts.push((size, bold, font));
+            self.fonts.push((size, face, font));
             font
         });
         unsafe {
@@ -763,13 +982,22 @@ impl Pen {
     }
 
     fn text(&mut self, text: &str, size: i32, bold: bool, color: COLORREF) {
-        self.text_until(WIDTH - PAD, text, size, bold, color);
+        let (left, right) = (self.px(PAD), self.px(WIDTH - PAD));
+        self.text_in(left, right, text, size, bold, color);
     }
 
-    fn text_until(&mut self, right: i32, text: &str, size: i32, bold: bool, color: COLORREF) {
+    /// Text between two sides, in as many lines as it needs.
+    fn text_in(
+        &mut self,
+        left: i32,
+        right: i32,
+        text: &str,
+        size: i32,
+        bold: bool,
+        color: COLORREF,
+    ) {
         self.font(size, bold, color);
         let mut units: Vec<u16> = text.encode_utf16().collect();
-        let (left, right) = (self.px(PAD), self.px(right));
         let mut r = RECT {
             left,
             top: self.y,
@@ -822,93 +1050,111 @@ impl Pen {
     }
 
     /// Outline for the button chosen with the Tab key.
-    fn outline(&self, r: RECT) {
-        let w = self.px(2);
-        for side in [
-            RECT {
-                bottom: r.top + w,
-                ..r
-            },
-            RECT {
-                top: r.bottom - w,
-                ..r
-            },
-            RECT {
-                right: r.left + w,
-                ..r
-            },
-            RECT {
-                left: r.right - w,
-                ..r
-            },
-        ] {
-            self.fill(side, self.theme.text);
-        }
+    fn outline(&mut self, r: RECT, radius: i32) {
+        let (radius, width) = (self.px(radius) as f32, self.px(2) as f32);
+        self.shape(r, radius, Some(width), self.theme.text);
     }
 
-    /// Returns where the tab ends.
     fn tab(
         &mut self,
-        x: i32,
+        r: RECT,
         name: &str,
         action: Action,
         open: bool,
         (hover, focus): (bool, bool),
-    ) -> i32 {
-        let right = x + self.width(name, 14, true);
-        let r = RECT {
-            left: x,
-            top: self.y,
-            right,
-            bottom: self.y + self.px(30),
-        };
+    ) {
+        if open {
+            self.round(r, 7, self.theme.raised);
+        }
         let color = if open || hover {
             self.theme.text
         } else {
             self.theme.soft
         };
-        self.label(name, r, 14, true, color, DT_LEFT);
-        if open {
-            self.fill(
-                RECT {
-                    top: r.bottom - self.px(2),
-                    ..r
-                },
-                self.theme.accent,
-            );
-        }
-        let m = self.px(6);
-        let hit = RECT {
-            left: r.left - m,
-            right: r.right + m,
-            ..r
-        };
+        self.label(name, r, 14, true, color, DT_CENTER);
         if focus {
-            self.outline(hit);
+            self.outline(r, 7);
         }
-        self.buttons.push((hit, action));
-        right
+        self.buttons.push((r, action));
     }
 
-    fn button_at(
+    /// Slides from left (0, off) to right (1, on).
+    fn switch(&mut self, r: RECT, at: f32, action: Action, (hover, focus): (bool, bool)) {
+        let height = r.bottom - r.top;
+        let mut track = mix(self.theme.off, self.theme.accent, at);
+        if hover {
+            track = mix(track, self.theme.text, 0.12);
+        }
+        self.shape(r, height as f32 / 2.0, None, track);
+        let inset = self.px(4);
+        let size = height - inset * 2;
+        let travel = (r.right - r.left - inset * 2 - size) as f32;
+        let left = r.left + inset + (travel * at).round() as i32;
+        let knob = RECT {
+            left,
+            top: r.top + inset,
+            right: left + size,
+            bottom: r.top + inset + size,
+        };
+        self.shape(knob, size as f32 / 2.0, None, self.theme.back);
+        let m = self.px(4);
+        let around = RECT {
+            left: r.left - m,
+            top: r.top - m,
+            right: r.right + m,
+            bottom: r.bottom + m,
+        };
+        if focus {
+            self.outline(around, 40);
+        }
+        self.buttons.push((around, action));
+    }
+
+    fn key_width(&mut self, key: &str) -> i32 {
+        (self.width(key, 13, true) + self.px(16)).max(self.px(28))
+    }
+
+    fn keys_width(&mut self, keys: &[&str]) -> i32 {
+        let gaps = self.px(4) * (keys.len() as i32 - 1);
+        keys.iter().map(|k| self.key_width(k)).sum::<i32>() + gaps
+    }
+
+    /// The shortcut, each key drawn like one on a keyboard.
+    fn keys(
         &mut self,
         r: RECT,
-        text: &str,
+        keys: &[&str],
         on: bool,
         action: Action,
         (hover, focus): (bool, bool),
     ) {
-        let (back, color) = match (on, hover) {
-            (true, _) => (self.theme.accent, self.theme.back),
-            (false, true) => (self.theme.hover, self.theme.text),
-            (false, false) => (self.theme.line, self.theme.text),
+        let (mut back, color) = if on {
+            (self.theme.accent, self.theme.back)
+        } else {
+            (self.theme.raised, self.theme.text)
         };
-        self.fill(r, back);
-        self.label(text, r, 13, true, color, DT_CENTER);
-        if focus {
-            self.outline(r);
+        if hover {
+            back = mix(back, self.theme.text, 0.12);
         }
-        self.buttons.push((r, action));
+        let mut left = r.left;
+        for key in keys {
+            let right = left + self.key_width(key);
+            let cap = RECT { left, right, ..r };
+            self.round(cap, 6, back);
+            self.label(key, cap, 13, true, color, DT_CENTER);
+            left = right + self.px(4);
+        }
+        let m = self.px(4);
+        let around = RECT {
+            left: r.left - m,
+            top: r.top - m,
+            right: r.right + m,
+            bottom: r.bottom + m,
+        };
+        if focus {
+            self.outline(around, 9);
+        }
+        self.buttons.push((around, action));
     }
 
     fn button(&mut self, text: &str, action: Action, state: (bool, bool)) {
@@ -920,34 +1166,63 @@ impl Pen {
             right,
             bottom: self.y + self.px(30),
         };
-        self.button_at(r, text, false, action, state);
+        let (hover, focus) = state;
+        let back = if hover {
+            self.theme.hover
+        } else {
+            self.theme.line
+        };
+        self.round(r, 8, back);
+        self.label(text, r, 13, true, self.theme.text, DT_CENTER);
+        if focus {
+            self.outline(r, 8);
+        }
+        self.buttons.push((r, action));
         self.y = r.bottom;
     }
 
-    /// One setting: name, short explanation, and a button on the right.
+    /// One setting in a card: icon, name, short explanation, and on the right
+    /// a control of this width.
     fn option(
         &mut self,
+        icon: &str,
         name: &str,
         about: &str,
-        value: &str,
-        on: bool,
-        action: Action,
-        state: (bool, bool),
+        width: i32,
+        control: impl Fn(&mut Self, RECT),
     ) {
+        self.space(11);
         let top = self.y;
-        let width = (self.width(value, 13, true) + self.px(24)).max(self.px(56));
-        let right = self.px(WIDTH - PAD);
-        self.text_until(WIDTH - PAD - 130, name, 15, true, self.theme.text);
-        self.text_until(WIDTH - PAD - 130, about, 13, false, self.theme.soft);
-        let r = RECT {
-            left: right - width,
-            top: top + self.px(2),
-            right,
-            bottom: top + self.px(32),
-        };
-        self.button_at(r, value, on, action, state);
-        self.y = self.y.max(r.bottom);
-        self.space(16);
+        let left = self.px(EDGE + INSIDE);
+        let right = self.px(WIDTH - EDGE - INSIDE);
+        let (from, to) = (left + self.px(34), right - width - self.px(14));
+        self.text_in(from, to, name, 15, true, self.theme.text);
+        self.text_in(from, to, about, 13, false, self.theme.soft);
+        let bottom = self.y;
+        if self.draw {
+            self.face(18, Face::Icons, self.theme.accent);
+            let mut units: Vec<u16> = icon.encode_utf16().collect();
+            let mut r = RECT {
+                left,
+                top,
+                right: from,
+                bottom,
+            };
+            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT;
+            unsafe { DrawTextW(self.dc, &mut units, &mut r, format) };
+        }
+        let height = self.px(26);
+        let top = top + (bottom - top - height) / 2;
+        control(
+            self,
+            RECT {
+                left: right - width,
+                top,
+                right,
+                bottom: top + height,
+            },
+        );
+        self.space(12);
     }
 
     /// One past freeze. With a report, a click opens it.
@@ -962,7 +1237,7 @@ impl Pen {
         let middle = right - self.px(110);
         let (top, half) = (self.y, self.px(20));
         if let Some((action, (hover, focus))) = open {
-            let m = self.px(10);
+            let m = self.px(6);
             let r = RECT {
                 left: left - m,
                 top: top - self.px(4),
@@ -970,10 +1245,10 @@ impl Pen {
                 bottom: top + half * 2 + self.px(3),
             };
             if hover {
-                self.fill(r, self.theme.line);
+                self.round(r, 8, self.theme.line);
             }
             if focus {
-                self.outline(r);
+                self.outline(r, 8);
             }
             self.buttons.push((r, action));
         }
@@ -1150,7 +1425,7 @@ impl Pen {
     }
 }
 
-impl Drop for Pen {
+impl Drop for Pen<'_> {
     fn drop(&mut self) {
         unsafe {
             if let Some(original) = self.original {
