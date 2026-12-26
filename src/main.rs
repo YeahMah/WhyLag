@@ -7,24 +7,27 @@ use std::{
     cell::RefCell,
     mem::size_of,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::Ordering,
     },
 };
 use view::{Action, Page, View};
 use whylag::{
     analyze::analyze,
+    games,
+    install::{self, Opened, version},
     log::{self, Entry},
     model::Sample,
     net::Net,
-    sampler, saved,
+    sampler::{self, Event, last_minute, minute_until},
+    saved,
     settings::{self, Settings},
     stutter::Stutter,
 };
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
         },
         Graphics::{
             Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
@@ -53,7 +56,7 @@ use windows::{
                 NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
                 NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
                 NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP,
-                SHQueryUserNotificationState, Shell_NotifyIconW,
+                SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -62,13 +65,15 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("WhyLagWindow");
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0);
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0);
 const HOTKEY: i32 = 1;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Sent by a second copy of WhyLag to the one already running.
 const WM_SHOW_AGAIN: u32 = WM_APP + 2;
 /// The sampler noticed a freeze: whether to tell the user, and its time.
 const WM_FROZE: u32 = WM_APP + 3;
+/// Something else to tell the user is in the list of alerts.
+const WM_ALERT: u32 = WM_APP + 4;
 const MENU_SHOW: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_LIVE: usize = 3;
@@ -80,19 +85,44 @@ const NOTICE_TIMER: usize = 2;
 /// Runs only while a switch slides.
 const SLIDE_TIMER: usize = 3;
 
+/// What a click on the notice opens.
+#[derive(Clone, Copy)]
+enum Told {
+    Report(u64),
+    Live,
+    Games,
+}
+
+/// Something to tell the user that is not a freeze.
+struct Alert {
+    title: String,
+    text: String,
+    opens: Told,
+    /// Useless later, so it does not wait until a game ends.
+    only_now: bool,
+}
+
 struct App {
     history: sampler::History,
+    /// The game being played, which the sampler follows.
+    playing: Arc<Mutex<games::GameWatch>>,
     view: View,
     net: Net,
     stutter: Stutter,
-    auto: Arc<AtomicBool>,
+    /// The choices, for the sampler.
+    shared: Arc<Mutex<Settings>>,
+    alerts: Arc<Mutex<Vec<Alert>>>,
     /// A freeze was noticed that the user has not looked at yet.
     unseen: bool,
     /// Freezes the user was not told about yet: the time of the last, and how many.
     waiting: Option<(u64, u32)>,
-    /// The freeze in the notice on screen.
-    told: Option<u64>,
+    /// What the notice on screen is about.
+    told: Option<Told>,
     taskbar_created: u32,
+    /// The window is only a button in the taskbar.
+    minimized: bool,
+    /// Open the installed program once this one has closed.
+    hand_over: bool,
 }
 
 thread_local! {
@@ -104,11 +134,66 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+/// Asks the running WhyLag to exit and waits until it did.
+fn close_running() -> bool {
+    for i in 0..50 {
+        let Ok(window) = (unsafe { FindWindowW(CLASS, None) }) else { return true };
+        if i == 0 {
+            let exit = WPARAM(MENU_EXIT);
+            let _ = unsafe { PostMessageW(Some(window), WM_COMMAND, exit, LPARAM(0)) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Started from the list of apps in Windows.
+fn uninstall(quiet: bool) {
+    let ask = |text, style| {
+        quiet || unsafe { MessageBoxW(None, text, w!("WhyLag?"), style | MB_ICONQUESTION) } == IDYES
+    };
+    if !ask(w!("Remove WhyLag? from this PC?"), MB_YESNO) {
+        return;
+    }
+    let text = w!("Also delete your past freezes, games and settings?");
+    let data = !quiet && ask(text, MB_YESNO | MB_DEFBUTTON2);
+    let done = if close_running() {
+        install::uninstall(data).map_err(|e| e.to_string())
+    } else {
+        Err("WhyLag? is still running. Exit it first.".into())
+    };
+    if quiet {
+        return;
+    }
+    let (text, style) = match done {
+        Ok(()) => ("WhyLag? was removed.".to_string(), MB_ICONINFORMATION),
+        Err(e) => (format!("WhyLag? could not be removed completely.\n\n{e}"), MB_ICONERROR),
+    };
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("WhyLag?"), style) };
+}
+
 fn main() -> windows::core::Result<()> {
+    let quiet = std::env::args().any(|a| a == settings::QUIET);
+    if std::env::args().any(|a| a == install::UNINSTALL) {
+        uninstall(quiet);
+        return Ok(());
+    }
+    // Windows starts it quietly, and then there is nobody to ask.
+    let copy = if quiet { Opened::Installed } else { install::this_copy() };
+    match &copy {
+        Opened::Outdated => {
+            open_installed();
+            return Ok(());
+        }
+        // Otherwise the older one would just show itself.
+        Opened::Update(_) => {
+            close_running();
+        }
+        Opened::Installed | Opened::New => {}
+    }
     unsafe {
-        let _single = CreateMutexW(None, false, w!("WhyLag.SingleInstance"))?;
+        let single = CreateMutexW(None, false, w!("WhyLag.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let quiet = std::env::args().any(|a| a == settings::QUIET);
             if let (false, Ok(window)) = (quiet, FindWindowW(CLASS, None)) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(window, Some(&mut pid));
@@ -132,7 +217,7 @@ fn main() -> windows::core::Result<()> {
         let window = CreateWindowExW(
             WS_EX_TOPMOST,
             CLASS,
-            &HSTRING::from(concat!("WhyLag ", env!("CARGO_PKG_VERSION"))),
+            &HSTRING::from(format!("WhyLag? {}", version())),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -148,44 +233,112 @@ fn main() -> windows::core::Result<()> {
         let choices = Settings::load();
         let shortcut_ok = register(window, &choices);
         let net = Net::start(choices.net);
-        let stutter = Stutter::start(choices.stutter);
-        let auto = Arc::new(AtomicBool::new(choices.auto));
-        let notice = auto.clone();
+        let stutter = Stutter::start(choices.stutter, choices.stutter_ms);
+        let shared = Arc::new(Mutex::new(choices));
+        let alerts = Arc::new(Mutex::new(Vec::new()));
+        prune(choices.keep_days);
+        let (current, waiting) = (shared.clone(), alerts.clone());
         let target = window.0 as isize;
-        let history = sampler::start(net.clone(), stutter.clone(), move |samples| {
-            if notice.load(Ordering::Relaxed) {
-                let report = analyze(samples);
-                if let Some(time) = log::add(Entry::new(&report, true), &report, samples) {
-                    // A program that froze while closing is nothing to worry about.
-                    let tell = report.lasted > 0.0 && !report.closed;
-                    let (tell, time) = (WPARAM(tell as usize), LPARAM(time as isize));
-                    let _ = PostMessageW(Some(HWND(target as _)), WM_FROZE, tell, time);
+        let (history, playing) = sampler::start(net.clone(), stutter.clone(), move |event| {
+            let choices = *current.lock().unwrap();
+            let window = Some(HWND(target as _));
+            let alert = |title: String, text: &str, opens, only_now| {
+                let text = text.into();
+                waiting.lock().unwrap().push(Alert { title, text, opens, only_now });
+                let _ = PostMessageW(window, WM_ALERT, WPARAM(0), LPARAM(0));
+            };
+            match event {
+                Event::Froze(samples) if choices.auto => {
+                    let report = analyze(samples);
+                    if let Some(time) = log::add(Entry::new(&report, true), &report, samples) {
+                        // A program that froze while closing is nothing to worry about.
+                        let tell = report.lasted > 0.0 && !report.closed;
+                        let (tell, time) = (WPARAM(tell as usize), LPARAM(time as isize));
+                        let _ = PostMessageW(window, WM_FROZE, tell, time);
+                    }
+                    prune(choices.keep_days);
                 }
+                Event::MemoryFull(most) if choices.warn_memory => {
+                    let text = most.map_or("Close programs you do not need.".into(), |u| {
+                        let gb = u.value / (1u64 << 30) as f64;
+                        format!("{} uses the most, {gb:.1} GB. Click to see all.", u.name)
+                    });
+                    alert("Memory is almost full".into(), &text, Told::Live, true);
+                }
+                Event::TooHot(degrees) if choices.warn_heat => {
+                    let title = format!("The graphics card got too hot: {degrees:.0} °C");
+                    let text = "It slowed itself down. Clean out dust and give the fans room.";
+                    alert(title, text, Told::Live, false);
+                }
+                Event::Played(session) => {
+                    if choices.sum_up {
+                        alert(session.name.clone(), &session.about(), Told::Games, false);
+                    }
+                    if choices.games {
+                        games::add(session);
+                        prune(choices.keep_days);
+                    }
+                }
+                _ => {}
             }
         });
         let app = App {
             history,
+            playing,
             view: View::new(choices, shortcut_ok),
             net,
             stutter,
-            auto,
+            shared,
+            alerts,
             unseen: false,
             waiting: None,
             told: None,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            minimized: false,
+            hand_over: false,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         tray(window, NIM_ADD);
-        if !std::env::args().any(|a| a == settings::QUIET) {
-            open(window, Page::Live);
+        match copy {
+            Opened::New => open(window, Page::Install),
+            Opened::Update(old) => {
+                with_app(|app| app.view.replaces = Some(old));
+                open(window, Page::Install);
+            }
+            _ if quiet => {}
+            _ => home(window),
         }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             DispatchMessageW(&message);
         }
+        if with_app(|app| app.hand_over) == Some(true) {
+            let _ = CloseHandle(single); // so the installed one may start
+            open_installed();
+        }
     }
     Ok(())
+}
+
+fn open_installed() {
+    if let Some(program) = install::program() {
+        let _ = std::process::Command::new(program).spawn();
+    }
+}
+
+/// Installs this file, then goes on with the installed program.
+fn install_now(window: HWND) {
+    match install::install() {
+        Ok(()) => {
+            with_app(|app| app.hand_over = true);
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        Err(e) => {
+            let text = HSTRING::from(format!("WhyLag? could not be installed.\n\n{e}"));
+            unsafe { MessageBoxW(Some(window), &text, w!("WhyLag?"), MB_ICONERROR) };
+        }
+    }
 }
 
 fn register(window: HWND, choices: &Settings) -> bool {
@@ -200,17 +353,43 @@ impl App {
     fn samples(&self) -> Vec<Sample> {
         self.history.lock().unwrap().iter().cloned().collect()
     }
+
+    fn load_live(&mut self) {
+        let samples = self.samples();
+        self.view.set_live(samples);
+    }
+}
+
+/// The live readings, or the welcome page for a new user.
+fn home(window: HWND) {
+    let new = with_app(|app| {
+        let choices = &mut app.view.settings;
+        let new = !std::mem::replace(&mut choices.welcomed, true);
+        if new {
+            choices.save();
+        }
+        new
+    });
+    open(window, if new == Some(true) { Page::Welcome } else { Page::Live });
 }
 
 fn open(window: HWND, page: Page) {
     stop_capture(window);
     with_app(|app| {
         app.view.page = page;
+        app.view.mouse_at(None);
         match page {
-            Page::Live => app.view.samples = app.samples(),
-            Page::History => app.view.load_history(),
+            Page::Live => {
+                app.load_live();
+                app.view.load_history(); // the large window lists the last freezes
+            }
+            Page::History => {
+                app.view.set_list(0);
+                app.view.load_history();
+                fill_report(app);
+            }
             Page::Settings => app.view.startup = settings::starts_with_windows(),
-            Page::Report => {}
+            Page::Report | Page::Welcome | Page::Install => {}
         }
     });
     if page == Page::History {
@@ -224,12 +403,39 @@ fn open(window: HWND, page: Page) {
     }
 }
 
+/// The large window shows a report next to the past freezes.
+fn fill_report(app: &mut App) {
+    if let Some(time) = app.view.missing_report()
+        && let Some((report, samples)) = saved::load(time)
+    {
+        app.view.show_report(report, samples, time);
+    }
+}
+
+/// Makes a report about an earlier moment of the live charts.
+fn explain(window: HWND, age: i32) {
+    /// What happens right after a freeze belongs to it.
+    const AFTER: f64 = 5.0;
+    let done = with_app(|app| {
+        let all = &app.view.samples;
+        let now = all.last()?.t;
+        let samples = minute_until(all, now - age as f64 + AFTER).to_vec();
+        let time = log::now().saturating_sub((now - samples.last()?.t).round() as u64);
+        app.view.show_report(analyze(&samples), samples, time);
+        Some(())
+    });
+    if done.flatten().is_some() {
+        stop_live(window);
+        present(window);
+    }
+}
+
 /// Answers "what just happened?" from the last minute of readings.
 fn investigate(window: HWND) {
     stop_live(window); // the answer stays as it was when you asked
     stop_capture(window);
     with_app(|app| {
-        let samples = app.samples();
+        let samples = last_minute(&app.samples()).to_vec();
         let report = analyze(&samples);
         let entry = Entry::new(&report, false);
         let time = entry.time;
@@ -254,11 +460,11 @@ fn open_saved(window: HWND, time: u64) {
 
 /// The user looked, so the dot and the waiting notice can go.
 fn seen(window: HWND) {
-    stop_notice(window);
     let had_dot = with_app(|app| {
         app.waiting = None;
         std::mem::take(&mut app.unseen)
     });
+    stop_notice(window);
     if had_dot == Some(true) {
         tray(window, NIM_MODIFY);
     }
@@ -266,12 +472,12 @@ fn seen(window: HWND) {
 
 /// The sampler noticed a freeze by itself and it is over.
 fn froze(window: HWND, tell: bool, time: u64) {
-    let visible = unsafe { IsWindowVisible(window) }.as_bool();
+    let visible = unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() };
     let (looking, waiting) = with_app(|app| {
-        let looking = visible && app.view.page == Page::History;
-        if looking {
-            app.view.load_history();
-        } else {
+        let listed = app.view.page == Page::History || app.view.wide();
+        let looking = visible && listed;
+        app.view.load_history();
+        if !looking {
             app.unseen = true;
             if tell && app.view.settings.notify {
                 app.waiting = Some((time, app.waiting.map_or(1, |w| w.1 + 1)));
@@ -291,41 +497,98 @@ fn froze(window: HWND, tell: bool, time: u64) {
     }
 }
 
+/// No game or full screen program is in front.
+fn may_tell() -> bool {
+    let state = unsafe { SHQueryUserNotificationState() };
+    state.is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS || s == QUNS_APP)
+}
+
+/// There is a new alert. It comes with the next tick of the timer.
+fn alerted(window: HWND) {
+    let now = may_tell();
+    with_app(|app| app.alerts.lock().unwrap().retain(|a| now || !a.only_now));
+    unsafe { SetTimer(Some(window), NOTICE_TIMER, 3000, None) };
+    stop_notice(window);
+}
+
 /// Shows the waiting notice, but never over a game or a full screen program.
 fn try_notice(window: HWND) {
-    let state = unsafe { SHQueryUserNotificationState() };
-    if !state.is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS || s == QUNS_APP) {
+    if !may_tell() {
         return;
     }
+    let frozen = with_app(|app| app.waiting.take()).flatten();
+    let freeze = frozen.and_then(|(time, count)| {
+        let (report, _) = saved::load(time)?;
+        let name = report.frozen.as_deref().unwrap_or("The PC");
+        Some(Alert {
+            title: format!("{name} froze for about {:.0} seconds", report.lasted),
+            text: match count {
+                1 => "Click to see what happened.".to_string(),
+                n => format!("There were {n} freezes. Click to see the last one."),
+            },
+            opens: Told::Report(time),
+            only_now: false,
+        })
+    });
+    let next = || {
+        with_app(|app| {
+            let mut alerts = app.alerts.lock().unwrap();
+            (!alerts.is_empty()).then(|| alerts.remove(0))
+        })
+        .flatten()
+    };
+    if let Some(alert) = freeze.or_else(next) {
+        tell(window, &alert);
+    }
+    // One notice replaces another, so give the next one some time.
+    unsafe { SetTimer(Some(window), NOTICE_TIMER, 10_000, None) };
     stop_notice(window);
-    let Some((time, count)) = with_app(|app| app.waiting.take()).flatten() else {
-        return;
-    };
-    let Some((report, _)) = saved::load(time) else {
-        return;
-    };
-    let name = report.frozen.as_deref().unwrap_or("The PC");
-    let title = format!("{name} froze for about {:.0} seconds", report.lasted);
-    let text = match count {
-        1 => "Click to see what happened.".to_string(),
-        n => format!("There were {n} freezes. Click to see the last one."),
-    };
-    with_app(|app| app.told = Some(time));
+}
+
+fn tell(window: HWND, alert: &Alert) {
+    let sound = with_app(|app| {
+        app.told = Some(alert.opens);
+        app.view.settings.sound
+    });
+    let quiet = if sound == Some(true) { Default::default() } else { NIIF_NOSOUND };
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
         uID: 1,
         uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_USER | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
+        dwInfoFlags: NIIF_USER | quiet | NIIF_RESPECT_QUIET_TIME,
         ..Default::default()
     };
-    copy_text(&mut data.szInfoTitle, &title);
-    copy_text(&mut data.szInfo, &text);
+    copy_text(&mut data.szInfoTitle, &alert.title);
+    copy_text(&mut data.szInfo, &alert.text);
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
+/// Stops the timer, unless something is still waiting to be told.
 fn stop_notice(window: HWND) {
-    let _ = unsafe { KillTimer(Some(window), NOTICE_TIMER) };
+    let more = with_app(|app| app.waiting.is_some() || !app.alerts.lock().unwrap().is_empty());
+    if more != Some(true) {
+        let _ = unsafe { KillTimer(Some(window), NOTICE_TIMER) };
+    }
+}
+
+/// Deletes what is older than this many days. 0 keeps all.
+fn prune(days: u32) {
+    if days > 0 {
+        let before = log::now().saturating_sub(days as u64 * 24 * 3600);
+        log::prune(before);
+        games::prune(before);
+    }
+}
+
+/// Above other windows or not. A large window would hide all others.
+fn place(window: HWND) -> HWND {
+    let top = with_app(|app| app.view.settings.top) == Some(true);
+    if top && !unsafe { IsZoomed(window) }.as_bool() {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    }
 }
 
 /// Fills a fixed Windows text field, always leaving the ending zero.
@@ -381,6 +644,22 @@ fn act(window: HWND, action: Action) {
         Action::History => return open(window, Page::History),
         Action::Settings => return open(window, Page::Settings),
         Action::Open(time) => return open_saved(window, time),
+        Action::Welcome => return open(window, Page::Welcome),
+        Action::Install => return install_now(window),
+        Action::NotNow => return home(window),
+        Action::Explain(age) => return explain(window, age),
+        Action::Example => {
+            with_app(|app| app.view.show_example());
+            return present(window);
+        }
+        Action::Minutes(minutes) => {
+            with_app(|app| app.view.set_minutes(minutes));
+            return redraw(window);
+        }
+        Action::Sort(part) => {
+            with_app(|app| app.view.set_sort(part));
+            return redraw(window);
+        }
         Action::Copy => {
             let text = with_app(|app| app.view.report_text()).flatten();
             let done = text.is_some_and(|text| copy(window, &text));
@@ -392,12 +671,13 @@ fn act(window: HWND, action: Action) {
             return;
         }
         Action::ClearHistory => {
-            let text = w!("Delete the whole list of past freezes?");
+            let text = w!("Delete all past freezes, their reports and games?");
             let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
-            if unsafe { MessageBoxW(Some(window), text, w!("WhyLag"), style) } == IDYES {
+            if unsafe { MessageBoxW(Some(window), text, w!("WhyLag?"), style) } == IDYES {
                 log::clear();
+                games::clear();
             }
-            return open(window, Page::History);
+            return present(window);
         }
         Action::ChangeShortcut => {
             // Let go of the old keys, so they can be pressed here too.
@@ -408,19 +688,56 @@ fn act(window: HWND, action: Action) {
             settings::start_with_windows(!settings::starts_with_windows());
             with_app(|app| app.view.startup = settings::starts_with_windows());
         }
-        Action::ToggleNet | Action::ToggleAuto | Action::ToggleNotify | Action::ToggleStutter => {
+        Action::Folder => {
+            if let Some(folder) = log::folder() {
+                let folder = HSTRING::from(folder.as_path());
+                unsafe { ShellExecuteW(None, w!("open"), &folder, None, None, SW_SHOWNORMAL) };
+            }
+            return;
+        }
+        Action::Group(group) => {
+            stop_capture(window);
+            with_app(|app| app.view.set_group(group));
+        }
+        Action::List(list) => {
+            with_app(|app| app.view.set_list(list));
+        }
+        Action::From(from) => {
+            with_app(|app| app.view.set_from(from));
+        }
+        Action::Program(time) => {
+            with_app(|app| app.view.show_program(time));
+        }
+        Action::AllFreezes => {
+            with_app(|app| app.view.set_list(0));
+        }
+        _ => {
             with_app(|app| {
                 let choices = &mut app.view.settings;
+                let switch = match action {
+                    Action::ToggleNet => &mut choices.net,
+                    Action::ToggleStutter => &mut choices.stutter,
+                    Action::ToggleNotify => &mut choices.notify,
+                    Action::ToggleTop => &mut choices.top,
+                    Action::ToggleSound => &mut choices.sound,
+                    Action::ToggleWarnMemory => &mut choices.warn_memory,
+                    Action::ToggleWarnHeat => &mut choices.warn_heat,
+                    Action::ToggleGames => &mut choices.games,
+                    Action::ToggleSumUp => &mut choices.sum_up,
+                    Action::ToggleAuto => &mut choices.auto,
+                    _ => &mut false,
+                };
+                *switch = !*switch;
                 match action {
-                    Action::ToggleNet => choices.net = !choices.net,
-                    Action::ToggleStutter => choices.stutter = !choices.stutter,
-                    Action::ToggleNotify => choices.notify = !choices.notify,
-                    _ => choices.auto = !choices.auto,
+                    Action::Theme(theme) => choices.theme = theme,
+                    Action::StutterMs(ms) => choices.stutter_ms = ms,
+                    Action::Keep(days) => choices.keep_days = days,
+                    _ => {}
                 }
                 choices.save();
                 app.net.set(choices.net);
-                app.stutter.set(choices.stutter);
-                app.auto.store(choices.auto, Ordering::Relaxed);
+                app.stutter.set(choices.stutter, choices.stutter_ms);
+                *app.shared.lock().unwrap() = *choices;
             });
         }
     }
@@ -492,10 +809,14 @@ fn redraw(window: HWND) {
 /// Sizes the window to its content and shows it on the screen in use.
 fn present(window: HWND) {
     unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        let zoomed = IsZoomed(window).as_bool();
         let open = IsWindowVisible(window).as_bool();
         let reference = if open { window } else { GetForegroundWindow() };
         let area = work_area(MonitorFromWindow(reference, MONITOR_DEFAULTTONEAREST));
-        if !open {
+        if !open && !zoomed {
             // Move first: the size depends on the scaling of that screen.
             let (x, y) = (area.left + 50, area.top + 50);
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
@@ -515,6 +836,14 @@ fn present(window: HWND) {
             &dark as *const _ as _,
             size_of_val(&dark) as u32,
         );
+        if zoomed {
+            // Not ShowWindow: its first call in a program also restores the size.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags);
+            redraw(window);
+            let _ = SetForegroundWindow(window);
+            return;
+        }
         let mut frame = RECT {
             left: 0,
             top: 0,
@@ -533,8 +862,7 @@ fn present(window: HWND) {
                 (area.top + area.bottom - height) / 2,
             )
         };
-        let topmost = Some(HWND_TOPMOST);
-        let _ = SetWindowPos(window, topmost, x, y, width, height, SWP_SHOWWINDOW);
+        let _ = SetWindowPos(window, Some(place(window)), x, y, width, height, SWP_SHOWWINDOW);
         redraw(window);
         let _ = SetForegroundWindow(window);
     }
@@ -543,6 +871,9 @@ fn present(window: HWND) {
 /// Resizes the open window when a new row appeared or went away.
 fn fit(window: HWND) {
     unsafe {
+        if IsIconic(window).as_bool() || IsZoomed(window).as_bool() {
+            return;
+        }
         let dpi = GetDpiForWindow(window);
         let Some((width, height)) = with_app(|app| app.view.measure(dpi)) else { return };
         let mut now = RECT::default();
@@ -555,6 +886,50 @@ fn fit(window: HWND) {
             let _ = SetWindowPos(window, None, 0, 0, w, h, flags);
         }
     }
+}
+
+/// The window was minimized, maximized or restored. Nothing is drawn while
+/// minimized, and the maximized window shows more.
+fn resized(window: HWND, kind: u32, size: POINT) {
+    if kind == SIZE_MINIMIZED {
+        with_app(|app| app.minimized = true);
+        stop_live(window);
+        stop_capture(window);
+        return;
+    }
+    let full = (kind == SIZE_MAXIMIZED).then_some((size.x, size.y));
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let Some((before, changed, page)) = with_app(|app| {
+        let before = std::mem::replace(&mut app.minimized, false);
+        (before, app.view.set_full(full, dpi), app.view.page)
+    }) else {
+        return;
+    };
+    if changed {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(window, Some(place(window)), 0, 0, 0, 0, flags) };
+    }
+    if before || changed {
+        match page {
+            Page::Live => {
+                with_app(|app| {
+                    app.load_live();
+                    app.view.load_history();
+                });
+                unsafe { SetTimer(Some(window), LIVE_TIMER, 1000, None) };
+            }
+            Page::History => {
+                with_app(|app| {
+                    app.view.load_history();
+                    fill_report(app);
+                });
+                seen(window);
+            }
+            Page::Report | Page::Settings | Page::Welcome | Page::Install => {}
+        }
+        fit(window);
+    }
+    redraw(window);
 }
 
 fn work_area(monitor: HMONITOR) -> RECT {
@@ -578,7 +953,7 @@ fn tray(window: HWND, change: NOTIFY_ICON_MESSAGE) {
     let (shortcut, unseen) =
         with_app(|app| (app.view.settings.shortcut(), app.unseen)).unwrap_or_default();
     let news = if unseen { ": noticed a freeze" } else { "" };
-    copy_text(&mut data.szTip, &format!("WhyLag ({shortcut}){news}"));
+    copy_text(&mut data.szTip, &format!("WhyLag? ({shortcut}){news}"));
     let icon = if unseen { 2 } else { 1 };
     unsafe {
         if let Ok(module) = GetModuleHandleW(None) {
@@ -615,9 +990,9 @@ fn tray_menu(window: HWND) {
 extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
         WM_HOTKEY => investigate(window),
-        WM_SHOW_AGAIN => open(window, Page::Live),
+        WM_SHOW_AGAIN => home(window),
         WM_TIMER if w.0 == LIVE_TIMER => {
-            with_app(|app| app.view.samples = app.samples());
+            with_app(App::load_live);
             fit(window);
             redraw(window);
         }
@@ -627,12 +1002,19 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
             redraw(window);
         }
+        WM_ALERT => alerted(window),
         WM_FROZE => froze(window, w.0 != 0, l.0 as u64),
         WM_TIMER if w.0 == NOTICE_TIMER => try_notice(window),
         WM_TRAY => match l.0 as u32 {
             NIN_BALLOONUSERCLICK => {
-                if let Some(time) = with_app(|app| app.told.take()).flatten() {
-                    open_saved(window, time);
+                match with_app(|app| app.told.take()).flatten() {
+                    Some(Told::Report(time)) => open_saved(window, time),
+                    Some(Told::Live) => open(window, Page::Live),
+                    Some(Told::Games) => {
+                        open(window, Page::History);
+                        act(window, Action::List(2));
+                    }
+                    None => {}
                 }
             }
             WM_LBUTTONUP => investigate(window),
@@ -641,7 +1023,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         },
         WM_COMMAND => match w.0 & 0xFFFF {
             MENU_SHOW => investigate(window),
-            MENU_LIVE => open(window, Page::Live),
+            MENU_LIVE => home(window),
             MENU_EXIT => {
                 let _ = unsafe { DestroyWindow(window) };
             }
@@ -650,6 +1032,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         WM_PAINT => {
             with_app(|app| app.view.paint(window));
         }
+        WM_SIZE => resized(window, w.0 as u32, point(l)),
         WM_ERASEBKGND => return LRESULT(1), // paint covers everything
         WM_KEYDOWN => key_down(window, VIRTUAL_KEY(w.0 as u16)),
         // Alt and F10 combinations, only while choosing a shortcut.
@@ -696,7 +1079,12 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             // SAFETY: Windows passes the suggested position in lParam.
             let r = unsafe { *(l.0 as *const RECT) };
             let dpi = (w.0 & 0xFFFF) as u32;
-            if let Some((width, height)) = with_app(|app| app.view.measure(dpi)) {
+            if unsafe { IsZoomed(window) }.as_bool() {
+                let (width, height) = (r.right - r.left, r.bottom - r.top);
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = unsafe { SetWindowPos(window, None, r.left, r.top, width, height, flags) };
+                redraw(window);
+            } else if let Some((width, height)) = with_app(|app| app.view.measure(dpi)) {
                 let mut f = RECT {
                     left: 0,
                     top: 0,
@@ -718,7 +1106,10 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 }
             }
         }
+        // Windows shuts down or the user signs out. Nothing runs after this.
+        WM_ENDSESSION if w.0 != 0 => save_game(),
         WM_DESTROY => {
+            save_game();
             tray(window, NIM_DELETE);
             unsafe { PostQuitMessage(0) };
         }
@@ -731,6 +1122,16 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
     }
     LRESULT(0)
+}
+
+/// Keeps the game being played, because WhyLag closes before it does.
+fn save_game() {
+    with_app(|app| {
+        let over = app.playing.lock().unwrap().finish(log::now());
+        if let Some(session) = over.filter(|_| app.view.settings.games) {
+            games::add(session);
+        }
+    });
 }
 
 fn stop_live(window: HWND) {

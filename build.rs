@@ -41,7 +41,8 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
     out.resize(out.len().next_multiple_of(4), 0);
 }
 
-/// An amber magnifying glass, as a bitmap with transparency.
+/// A window torn in two, with the lower half out of place, as a bitmap with
+/// transparency.
 fn draw(size: u32, dot: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for v in [40, size, size * 2] {
@@ -51,23 +52,19 @@ fn draw(size: u32, dot: bool) -> Vec<u8> {
     out.extend([0; 24]);
     for y in (0..size).rev() {
         for x in 0..size {
-            let (mut glass, mut red) = (0, 0);
+            // 64 looks at each pixel make the edges smooth.
+            let (mut sum, mut hits) = ([0u32; 3], 0);
             for s in 0..64u32 {
                 let at = |p: u32, k: u32| (p as f32 + (k as f32 + 0.5) / 8.0) / size as f32;
-                let (x, y) = (at(x, s % 8), at(y, s / 8));
-                match (x - 0.79).hypot(y - 0.21) {
-                    ..0.21 if dot => red += 1,
-                    ..0.28 if dot => {} // a gap, so the dot stands out
-                    _ => glass += inside(x, y) as u32,
+                if let Some(color) = color(at(x, s % 8), at(y, s / 8), size, dot) {
+                    for (sum, c) in sum.iter_mut().zip(color) {
+                        *sum += c as u32;
+                    }
+                    hits += 1;
                 }
             }
-            let color = if red > glass {
-                [0x44, 0x44, 0xEF]
-            } else {
-                [0x1E, 0x9A, 0xF5]
-            };
-            out.extend(color); // blue, green, red
-            out.push(((glass + red) * 255 / 64) as u8);
+            out.extend(sum.map(|c| (c / hits.max(1)) as u8));
+            out.push((hits * 255 / 64) as u8);
         }
     }
     let mask_row = size.div_ceil(32) * 4;
@@ -75,10 +72,34 @@ fn draw(size: u32, dot: bool) -> Vec<u8> {
     out
 }
 
-fn inside(x: f32, y: f32) -> bool {
-    let (dx, dy) = (x - 0.41, y - 0.41);
-    let ring = (0.23..=0.36).contains(&dx.hypot(dy));
-    // Distance to the handle, a thick line with round ends.
-    let t = ((x - 0.68 + y - 0.68) / 2.0).clamp(0.0, 0.2);
-    ring || (x - 0.68 - t).hypot(y - 0.68 - t) <= 0.08
+/// Blue, green and red at a point of the icon, or None outside of it.
+fn color(x: f32, y: f32, size: u32, dot: bool) -> Option<[u8; 3]> {
+    if dot {
+        match (x - 0.79).hypot(y - 0.21) {
+            ..0.21 => return Some([0x44, 0x44, 0xEF]),
+            ..0.28 => return None, // a gap, so the dot stands out
+            _ => {}
+        }
+    }
+    // The halves start and end on whole pixels, so small icons stay sharp.
+    let snap = |v: f32| (v / 64.0 * size as f32).round() / size as f32;
+    let half = |left, top, right, bottom| {
+        (snap(left)..snap(right)).contains(&x) && (snap(top)..snap(bottom)).contains(&y)
+    };
+    let window =
+        |left, right| rounded(x, y, [snap(left), snap(14.0), snap(right), snap(50.0)], 0.08);
+    if half(12.0, 14.0, 46.0, 30.0) && window(12.0, 46.0) {
+        Some([0xFF, 0xFF, 0xFF])
+    } else if half(18.0, 35.0, 52.0, 50.0) && window(18.0, 52.0) {
+        Some([0x7B, 0x99, 0xF0])
+    } else {
+        rounded(x, y, [0.0, 0.0, 1.0, 1.0], 0.23).then_some([0x2C, 0x2C, 0x2C])
+    }
+}
+
+/// Whether a point is in a box with round corners: left, top, right, bottom.
+fn rounded(x: f32, y: f32, [left, top, right, bottom]: [f32; 4], radius: f32) -> bool {
+    let dx = (left + radius - x).max(x - right + radius).max(0.0);
+    let dy = (top + radius - y).max(y - bottom + radius).max(0.0);
+    dx.hypot(dy) <= radius
 }

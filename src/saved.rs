@@ -45,6 +45,11 @@ pub fn load(time: u64) -> Option<(Report, Vec<Sample>)> {
     from_text(&fs::read_to_string(reports()?.join(format!("{time}.txt"))).ok()?)
 }
 
+/// Forgets everything before this time.
+pub fn prune(before: u64) {
+    list().into_iter().filter(|t| *t < before).for_each(remove);
+}
+
 pub fn clear() {
     list().into_iter().for_each(remove);
 }

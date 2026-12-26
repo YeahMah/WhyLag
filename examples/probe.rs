@@ -7,7 +7,7 @@ fn main() {
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(10);
-    let mut sampler = Sampler::new(Net::start(true), Stutter::start(true));
+    let mut sampler = Sampler::new(Net::start(true), Stutter::start(true, 100));
     let mut samples = Vec::new();
     for _ in 0..secs {
         std::thread::sleep(std::time::Duration::from_secs(1));

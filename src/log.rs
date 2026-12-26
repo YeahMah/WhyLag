@@ -109,6 +109,52 @@ pub fn add(entry: Entry, report: &Report, samples: &[Sample]) -> Option<u64> {
     Some(time)
 }
 
+/// Forgets everything before this time.
+pub fn prune(before: u64) {
+    let _lock = LOCK.lock().unwrap();
+    let mut entries = load();
+    let all = entries.len();
+    entries.retain(|e| e.time >= before);
+    if entries.len() < all
+        && let Some(file) = file()
+    {
+        let _ = fs::write(file, entries.iter().map(Entry::line).collect::<String>());
+    }
+    saved::prune(before);
+}
+
+/// One program in the list of past freezes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offender {
+    pub name: String,
+    pub count: usize,
+    /// What was behind it most often.
+    pub cause: Cause,
+    /// The last time.
+    pub time: u64,
+}
+
+/// Every named program, the one with the most freezes first.
+pub fn offenders(entries: &[Entry]) -> Vec<Offender> {
+    let mut list: Vec<Offender> = Vec::new();
+    for e in entries.iter().filter(|e| !e.name.is_empty()) {
+        if list.iter().any(|o| o.name == e.name) {
+            continue;
+        }
+        let own: Vec<&Entry> = entries.iter().filter(|o| o.name == e.name).collect();
+        let times = |cause: Cause| own.iter().filter(|o| o.cause == cause).count();
+        let cause = own.iter().map(|o| o.cause).max_by_key(|c| times(*c));
+        list.push(Offender {
+            name: e.name.clone(),
+            count: own.len(),
+            cause: cause.unwrap_or(e.cause),
+            time: own.iter().map(|o| o.time).max().unwrap_or(e.time),
+        });
+    }
+    list.sort_by_key(|o| std::cmp::Reverse((o.count, o.time)));
+    list
+}
+
 pub fn clear() {
     let _lock = LOCK.lock().unwrap();
     if let Some(file) = file() {
@@ -164,6 +210,22 @@ mod tests {
             Entry::parse(unsure.line().trim_end_matches('\n')),
             Some(unsure)
         );
+    }
+
+    #[test]
+    fn sums_up_each_program() {
+        let mut list = [
+            entry(10, false, "a.exe"),
+            entry(20, true, "b.exe"),
+            entry(30, true, ""),
+            entry(40, true, "b.exe"),
+            entry(50, true, "b.exe"),
+        ];
+        list[1].cause = Cause::Cpu;
+        let sums = offenders(&list);
+        assert_eq!(sums.len(), 2);
+        assert_eq!((&*sums[0].name, sums[0].count, sums[0].time), ("b.exe", 3, 50));
+        assert_eq!(sums[0].cause, Cause::Memory);
     }
 
     #[test]

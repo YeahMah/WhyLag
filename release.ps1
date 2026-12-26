@@ -1,8 +1,10 @@
 # Tests, builds and copies the finished program to dist\WhyLag-<version>.exe.
+# 1.0.0 is written as 1.0.
 # The version comes from Cargo.toml. Raise it for every update.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+$version = $version -replace '^(\d+\.\d+)\.0$', '$1'
 $program = "dist\WhyLag-$version.exe"
 if (-not $version) { throw "No version in Cargo.toml." }
 if (Test-Path $program) { throw "$program already exists. Raise the version in Cargo.toml first." }

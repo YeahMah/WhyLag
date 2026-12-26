@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.0
+
+The first full version.
+
+- Installs itself: open the file once and click Install. WhyLag? is then in the Start menu, and in
+  Windows Settings under Installed apps, where you can remove it.
+- Opening a newer file offers to update the installed one. History and settings stay.
+- "Not now" runs it without installing.
+
+## 0.9.1
+
+- A game is remembered even when WhyLag? is closed or Windows shuts down while you play.
+- Videos in a browser are no longer checked for stutters.
+- The sum of a game says how often it kept stuttering, instead of counting every single hitch.
+
+## 0.9.0
+
+- The name is now WhyLag? with a question mark. File names stay without it, because Windows does not allow one there.
+- Settings has four groups: General, Watching, Notices and Data. The large window shows all of them at once, if the screen has room.
+- New choices: colors, staying on top, shortest stutter, sound, and how long history is kept.
+- Warns when memory is almost full, or when an NVIDIA graphics card got so hot that it slowed down.
+- History lists programs by how often they came up. Click one to see its freezes.
+- History remembers games: time played, highest temperature, freezes and stutters. A notice after the game can be turned on.
+- History can go back to older freezes.
+
+## 0.8.0
+
+- The window can be maximized, and then shows more: larger charts of the last 1, 5 or 10 minutes, a list of programs, and past freezes next to their reports.
+- Go back in time: point at a chart to see what each program used at that second. Click it for a report about that moment.
+- The list of programs can be sorted by CPU, memory, graphics card or disk.
+- History shows how many freezes each day of the last week had, in the maximized window.
+- A short welcome page for new users, with an example report. Open it again from Settings.
+- A new icon: a window torn in two.
+
+## 0.7.0
+
+- The window can be minimized to the taskbar.
+- Live says at a glance how the PC is doing, with a colored dot.
+- Each reading has its own card, color, icon, large number and smooth chart.
+- History shows the cause of each freeze as a colored dot.
+- A fully used graphics card is no longer shown as a warning, because games do that.
+
 ## 0.6.0
 
 - A new look: sliding switches, rounded cards, icons and clearer tabs.

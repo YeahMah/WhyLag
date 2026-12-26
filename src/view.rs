@@ -2,10 +2,13 @@
 
 use std::time::{Duration, Instant};
 use whylag::{
-    analyze::{Report, Verdict, frozen_times},
+    analyze::{Cause, Report, Verdict, analyze, frozen_times},
+    example,
+    games::{self, Session},
+    install::version,
     log::{self, Entry},
-    model::{Sample, Usage},
-    sampler::HISTORY_SECS,
+    model::{Program, Sample, Usage},
+    sampler::{HISTORY_SECS, LISTED, REPORT_SECS, last_minute},
     saved,
     settings::Settings,
 };
@@ -14,12 +17,16 @@ use windows::{
         Foundation::{COLORREF, FILETIME, HWND, POINT, RECT, SYSTEMTIME},
         Graphics::Gdi::*,
         System::{
+            LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
             Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
         },
-        UI::HiDpi::GetDpiForWindow,
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON, IMAGE_ICON, LR_SHARED, LoadImageW},
+        },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -28,6 +35,9 @@ pub enum Page {
     Report,
     History,
     Settings,
+    Welcome,
+    /// Asks whether to install the file that was opened.
+    Install,
 }
 
 /// What a click does.
@@ -41,12 +51,45 @@ pub enum Action {
     ToggleAuto,
     ToggleNotify,
     ToggleStutter,
+    ToggleTop,
+    ToggleSound,
+    ToggleWarnMemory,
+    ToggleWarnHeat,
+    ToggleGames,
+    ToggleSumUp,
+    Theme(u32),
+    StutterMs(u32),
+    /// Days of history.
+    Keep(u32),
+    /// Opens the folder with the files.
+    Folder,
+    /// A group of settings.
+    Group(u8),
+    /// Freezes, programs or games in History.
+    List(u8),
+    /// Shows past freezes from this one on.
+    From(usize),
+    /// Shows only the freezes of the program that came up at this time.
+    Program(u64),
+    AllFreezes,
     ChangeShortcut,
     ClearHistory,
     /// Opens the saved report of the freeze at this time.
     Open(u64),
     Copy,
     Exit,
+    Welcome,
+    Install,
+    /// Only runs this time.
+    NotNow,
+    /// Shows a made-up report.
+    Example,
+    /// How many minutes the charts of the large window show.
+    Minutes(i32),
+    /// What the list of programs is sorted by.
+    Sort(Part),
+    /// Makes a report about this many seconds ago.
+    Explain(i32),
 }
 
 struct Theme {
@@ -67,6 +110,47 @@ struct Theme {
     raised: COLORREF,
     /// A switch that is off.
     off: COLORREF,
+    /// Everything runs well.
+    good: COLORREF,
+    /// One color for each `Part`, in the same order.
+    parts: [COLORREF; 6],
+}
+
+/// The parts of the PC, each with its own color and icon.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Part {
+    Cpu,
+    Memory,
+    Graphics,
+    Heat,
+    Disk,
+    Internet,
+}
+
+impl Part {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Cpu => "\u{E950}",
+            Self::Memory => "\u{EEA0}",
+            Self::Graphics => "\u{E7F4}",
+            Self::Heat => "\u{E9CA}",
+            Self::Disk => "\u{EDA2}",
+            Self::Internet => icon::GLOBE,
+        }
+    }
+
+    /// The part behind a freeze, if one is known.
+    fn behind(cause: Cause) -> Option<Self> {
+        Some(match cause {
+            Cause::Cpu => Self::Cpu,
+            Cause::Memory => Self::Memory,
+            Cause::Graphics | Cause::GraphicsMemory => Self::Graphics,
+            Cause::Heat => Self::Heat,
+            Cause::Disk => Self::Disk,
+            Cause::Network => Self::Internet,
+            Cause::Stutter | Cause::Unknown => return None,
+        })
+    }
 }
 
 const fn rgb(hex: u32) -> COLORREF {
@@ -96,6 +180,15 @@ const DARK: Theme = Theme {
     track: rgb(0x27272B),
     raised: rgb(0x3F3F46),
     off: rgb(0x62626C),
+    good: rgb(0x3FBF6F),
+    parts: [
+        rgb(0x5AA9F8),
+        rgb(0xB08CF5),
+        rgb(0x4CC38A),
+        rgb(0xE3C740),
+        rgb(0xF59A1E),
+        rgb(0x3CC8C8),
+    ],
 };
 const LIGHT: Theme = Theme {
     back: rgb(0xFFFFFF),
@@ -111,9 +204,20 @@ const LIGHT: Theme = Theme {
     track: rgb(0xE8E8EB),
     raised: rgb(0xFFFFFF),
     off: rgb(0x8A8A93),
+    good: rgb(0x1E8A4C),
+    parts: [
+        rgb(0x2477C9),
+        rgb(0x7A52D1),
+        rgb(0x1E8A5A),
+        rgb(0x8A7400),
+        rgb(0xA85B00),
+        rgb(0x0E7F86),
+    ],
 };
 
 const WIDTH: i32 = 460;
+/// The large window needs this much room. Below, it is one column.
+const WIDE: i32 = 860;
 const PAD: i32 = 28;
 /// Where cards begin, and the space inside them.
 const EDGE: i32 = 18;
@@ -123,6 +227,16 @@ const SLIDE: Duration = Duration::from_millis(160);
 
 /// Symbols in the icon font of Windows 11.
 mod icon {
+    pub const EYE: &str = "\u{E7B3}";
+    pub const LIGHT: &str = "\u{EA80}";
+    pub const PIN: &str = "\u{E718}";
+    pub const BRIGHTNESS: &str = "\u{E706}";
+    pub const SLIDERS: &str = "\u{E9E9}";
+    pub const GAME: &str = "\u{E7FC}";
+    pub const SOUND: &str = "\u{E767}";
+    pub const CLOCK: &str = "\u{E81C}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const DELETE: &str = "\u{E74D}";
     pub const POWER: &str = "\u{E7E8}";
     pub const GLOBE: &str = "\u{E774}";
     pub const PAUSE: &str = "\u{E769}";
@@ -130,11 +244,14 @@ mod icon {
     pub const BELL: &str = "\u{EA8F}";
     pub const KEYBOARD: &str = "\u{E765}";
 }
-/// Readings at or above this are drawn in the warning color.
+/// Readings at or above this are drawn in the warning color, see `Row::hot`.
 const HOT: f64 = 90.0;
 
+/// The groups of settings.
+const GROUPS: [&str; 4] = ["General", "Watching", "Notices", "Data"];
+
 /// How many past freezes fit in the window.
-const SHOWN: usize = 8;
+const SHOWN: usize = 6;
 
 pub struct View {
     pub page: Page,
@@ -158,12 +275,30 @@ pub struct View {
     dark: bool,
     buttons: Vec<(RECT, Action)>,
     charts: Charts,
-    /// The second of the charts under the mouse.
+    /// The moment of the charts under the mouse, in seconds before their end.
     cursor: Option<i32>,
     hover: Option<Action>,
     focus: Option<Action>,
+    /// The size of the window in pixels while it is maximized.
+    full: Option<(i32, i32)>,
+    /// The maximized window has room for more than one column.
+    wide: bool,
+    minutes: i32,
+    sort: Part,
+    /// The open group of settings, and the open list in History.
+    group: u8,
+    list: u8,
+    /// The first freeze in the list.
+    from: usize,
+    /// Only the freezes of this program.
+    filter: Option<String>,
+    games: Vec<Session>,
+    /// The report is the made-up one.
+    example: bool,
     /// The switch that is sliding, and since when.
     sliding: Option<(Action, Instant)>,
+    /// The installed version that would be replaced.
+    pub replaces: Option<String>,
 }
 
 impl View {
@@ -187,17 +322,102 @@ impl View {
             cursor: None,
             hover: None,
             focus: None,
+            full: None,
+            wide: false,
+            minutes: 5,
+            sort: Part::Cpu,
+            group: 0,
+            list: 0,
+            from: 0,
+            filter: None,
+            games: Vec::new(),
+            example: false,
             sliding: None,
+            replaces: None,
         }
     }
 
     pub fn load_history(&mut self) {
         self.entries = log::read();
         self.saved = saved::list();
+        self.games = games::read();
+    }
+
+    /// Called when the window was maximized (with its size) or restored.
+    /// True when it went from one to the other.
+    pub fn set_full(&mut self, full: Option<(i32, i32)>, dpi: u32) -> bool {
+        let changed = self.full.is_some() != full.is_some();
+        self.full = full;
+        self.wide = full.is_some_and(|(width, _)| width * 96 >= WIDE * dpi as i32);
+        self.cursor = None;
+        changed
+    }
+
+    /// The large window shows the list of freezes next to the live readings.
+    pub fn wide(&self) -> bool {
+        self.wide
+    }
+
+    /// Takes over what the live page needs from all readings.
+    pub fn set_live(&mut self, samples: Vec<Sample>) {
+        self.samples = if self.wide { samples } else { last_minute(&samples).to_vec() };
+        self.report = None;
+    }
+
+    pub fn set_minutes(&mut self, minutes: i32) {
+        self.minutes = minutes;
+        self.cursor = None;
+    }
+
+    pub fn set_group(&mut self, group: u8) {
+        self.group = group;
+    }
+
+    /// Opens a list in History, from its start.
+    pub fn set_list(&mut self, list: u8) {
+        (self.list, self.from, self.filter) = (list, 0, None);
+    }
+
+    pub fn set_from(&mut self, from: usize) {
+        self.from = from;
+    }
+
+    pub fn show_program(&mut self, time: u64) {
+        let name = self.entries.iter().find(|e| e.time == time && !e.name.is_empty());
+        let name = name.map(|e| e.name.clone());
+        self.set_list(0);
+        self.filter = name;
+    }
+
+    pub fn set_sort(&mut self, sort: Part) {
+        self.sort = sort;
+    }
+
+    /// The last freeze with a report, if the large window has none open.
+    pub fn missing_report(&self) -> Option<u64> {
+        let missing = self.wide && self.page == Page::History && self.report.is_none();
+        self.saved.last().copied().filter(|_| missing)
+    }
+
+    pub fn show_example(&mut self) {
+        let samples = example::minute();
+        self.show_report(analyze(&samples), samples, log::now());
+        (self.repeats, self.example) = (None, true);
+    }
+
+    /// Seconds shown in each chart.
+    fn span(&self) -> i32 {
+        if self.wide && self.page == Page::Live {
+            self.minutes * 60
+        } else {
+            REPORT_SECS as i32
+        }
     }
 
     pub fn show_report(&mut self, report: Report, samples: Vec<Sample>, time: u64) {
-        let entries = &log::read();
+        self.load_history();
+        let entries = &self.entries;
+        self.example = false;
         self.time = time;
         self.copied = false;
         self.repeats = match &report.verdict {
@@ -210,19 +430,21 @@ impl View {
         self.report = Some(report);
         self.samples = samples;
         self.page = Page::Report;
-        self.focus = None;
+        (self.focus, self.cursor) = (None, None);
     }
 
     pub fn action_at(&self, at: POINT) -> Option<Action> {
         let inside =
             |r: &RECT| (r.left..r.right).contains(&at.x) && (r.top..r.bottom).contains(&at.y);
-        self.buttons.iter().find(|b| inside(&b.0)).map(|b| b.1)
+        let button = self.buttons.iter().find(|b| inside(&b.0)).map(|b| b.1);
+        let explain = || self.charts.age_at(at).filter(|_| self.wide && self.page == Page::Live);
+        button.or_else(|| explain().map(Action::Explain))
     }
 
     /// True when the window has to be drawn again.
     pub fn mouse_at(&mut self, at: Option<POINT>) -> bool {
         let hover = at.and_then(|at| self.action_at(at));
-        let cursor = at.and_then(|at| self.charts.second_at(at));
+        let cursor = at.and_then(|at| self.charts.age_at(at));
         let old = (self.hover, self.cursor);
         (self.hover, self.cursor) = (hover, cursor);
         old != (hover, cursor)
@@ -233,8 +455,8 @@ impl View {
         let report = self.report.as_ref()?;
         let (label, headline, note) = report.title();
         let mut lines = vec![format!(
-            "WhyLag {}, {}",
-            env!("CARGO_PKG_VERSION"),
+            "WhyLag? {}, {}",
+            version(),
             moment(self.time)
         )];
         lines.push(label.map_or(headline.into(), |l| format!("{l}: {headline}")));
@@ -246,7 +468,7 @@ impl View {
         }
         lines.extend([String::new(), "Highest in the last minute:".into()]);
         for row in self.rows() {
-            lines.push(format!("{}: {}", row.name, row.peak(&self.samples)));
+            lines.push(format!("{}: {}", row.name, row.report(&self.samples)));
         }
         Some(lines.join("\r\n"))
     }
@@ -264,6 +486,7 @@ impl View {
         if has(|s| s.degrees() > 0.0) {
             rows.push(Row {
                 name: "GPU heat",
+                part: Part::Heat,
                 value: Sample::degrees,
                 show: |s| match s.degrees() {
                     0.0 => "-".into(),
@@ -273,9 +496,11 @@ impl View {
         }
         rows.push(Row::percent("Disk", Sample::disk_percent));
         let live = matches!(self.page, Page::Live);
+        // The large window also shows the time before the check was turned on.
         if (live && self.settings.net) || (!live && has(|s| s.net.is_some())) {
             rows.push(Row {
                 name: "Internet",
+                part: Part::Internet,
                 value: net_level,
                 show: net_text,
             });
@@ -291,6 +516,12 @@ impl View {
             Action::ToggleAuto => self.settings.auto,
             Action::ToggleNotify => self.settings.notify,
             Action::ToggleStutter => self.settings.stutter,
+            Action::ToggleTop => self.settings.top,
+            Action::ToggleSound => self.settings.sound,
+            Action::ToggleWarnMemory => self.settings.warn_memory,
+            Action::ToggleWarnHeat => self.settings.warn_heat,
+            Action::ToggleGames => self.settings.games,
+            Action::ToggleSumUp => self.settings.sum_up,
             _ => return None,
         })
     }
@@ -355,6 +586,9 @@ impl View {
             )
         };
         self.dark = light == 0;
+        if self.settings.theme != 0 {
+            self.dark = self.settings.theme == 2;
+        }
     }
 
     /// Window content size in pixels.
@@ -363,7 +597,7 @@ impl View {
             let dc = CreateCompatibleDC(None);
             let mut pen = Pen::new(dc, dpi, self.theme(), false);
             self.layout(&mut pen);
-            let size = (pen.px(WIDTH), pen.y);
+            let size = self.full.unwrap_or((pen.px(WIDTH), pen.y));
             drop(pen);
             let _ = DeleteDC(dc);
             size
@@ -428,16 +662,383 @@ impl View {
     }
 
     fn layout(&self, p: &mut Pen) {
+        p.span = self.span();
+        if let Some((width, height)) = self.full {
+            let alone = matches!(self.page, Page::Welcome | Page::Install);
+            if self.wide && !alone {
+                return self.layout_wide(p, width, height);
+            }
+            p.column((width - p.wide) / 2, p.wide);
+            if alone {
+                p.y = ((height - p.px(430)) / 3).max(0);
+            }
+        }
+        if self.page == Page::Welcome {
+            self.welcome(p);
+            return p.space(20);
+        }
+        if self.page == Page::Install {
+            self.install(p);
+            return p.space(20);
+        }
         p.space(14);
         self.tabs(p);
         p.space(20);
         match self.page {
             Page::Live => self.live(p),
-            Page::Report => self.report(p),
-            Page::History => self.history(p),
+            Page::Report => self.report(p, None),
+            Page::History => self.history(p, None),
             Page::Settings => self.settings(p),
+            Page::Welcome | Page::Install => {}
         }
         p.space(20);
+    }
+
+    /// The maximized window: readings and programs, or freezes and a report.
+    fn layout_wide(&self, p: &mut Pen, width: i32, height: i32) {
+        let across = (width - p.px(20)).min(p.px(1560));
+        let left = (width - across) / 2;
+        let bottom = height - p.px(18);
+        // Columns have empty edges, so let them overlap a little.
+        let overlap = p.px(EDGE * 2 - 12);
+        p.y = p.px(14);
+        p.column(left, p.px(WIDTH));
+        self.tabs(p);
+        p.space(20);
+        let top = p.y;
+        if self.page == Page::Settings {
+            // All groups next to each other, if there is room.
+            let one = ((across + overlap * 2) / 3).min(p.px(500));
+            if one < p.px(430) || height < p.px(720) {
+                p.column((width - p.wide) / 2, p.wide);
+                return self.settings(p);
+            }
+            for (i, groups) in [&[0][..], &[1, 3], &[2]].into_iter().enumerate() {
+                p.y = top;
+                p.column(left + (one - overlap) * i as i32, one);
+                for &group in groups {
+                    p.text(GROUPS[group as usize], 20, true, p.theme.text);
+                    p.space(12);
+                    self.group(p, group);
+                    p.space(22);
+                }
+            }
+        } else if self.page == Page::Live {
+            let side = (across * 38 / 100).clamp(p.px(420), p.px(600));
+            let main = across - side + overlap;
+            p.column(left, main);
+            self.headline(p);
+            p.space(14);
+            let body = p.y;
+            p.y = top;
+            p.column(left + main - overlap, side);
+            self.periods(p);
+            p.y = body;
+            self.programs(p, bottom);
+            self.recent(p, bottom);
+
+            p.y = body;
+            p.column(left, main);
+            let rows = self.rows();
+            let room = bottom - body - p.px(28);
+            let tile = p.tile_height(room, rows.len(), 102, 280);
+            p.tiles(&rows, &self.samples, false, tile, |row| Some(self.note(row)));
+            p.space(10);
+            let text = "Point at a chart to go back in time. Click it for a report about that moment.";
+            p.under_charts(text, &self.samples, log::now());
+        } else {
+            let side = p.px(WIDTH);
+            p.column(left, side);
+            self.history(p, Some(bottom));
+            p.y = top;
+            p.column(left + side - overlap, (across - side + overlap).min(p.px(1120)));
+            if self.report.is_some() {
+                self.report(p, Some(bottom));
+            } else {
+                p.text("Click a freeze to see its report here.", 15, false, p.theme.soft);
+            }
+        }
+    }
+
+    /// The first thing a new user sees.
+    fn welcome(&self, p: &mut Pen) {
+        p.space(26);
+        p.app_icon(56);
+        p.space(14);
+        p.text("Welcome to WhyLag?", 26, true, p.theme.text);
+        p.space(4);
+        let text = "Finds out why your PC, a game or an app froze.";
+        p.text(text, 15, false, p.theme.soft);
+        p.space(18);
+        let shortcut = format!("Press {} after a freeze", self.settings.shortcut());
+        let steps = [
+            (icon::EYE, "It watches quietly", "You can close the window. It stays next to the clock."),
+            (icon::KEYBOARD, &shortcut, "You see what most likely caused it."),
+            (icon::LIGHT, "Try what it suggests", "It never closes or changes anything itself."),
+        ];
+        p.card(|p| {
+            for (i, (icon, name, about)) in steps.into_iter().enumerate() {
+                if i > 0 {
+                    p.divider();
+                }
+                p.option(icon, name, about, 0, |_, _| {});
+            }
+        });
+        p.space(18);
+        let y = p.y;
+        p.button("Start", Action::Live, self.state(Action::Live));
+        let next = p.buttons.last().map_or(0, |b| b.0.right) + p.px(8);
+        p.y = y;
+        p.button_at(next, "See an example", Action::Example, self.state(Action::Example));
+    }
+
+    /// Shown when a file is opened that is not the installed program.
+    fn install(&self, p: &mut Pen) {
+        p.space(26);
+        p.app_icon(56);
+        p.space(14);
+        let (title, text, button) = match &self.replaces {
+            Some(old) => (
+                "Update WhyLag?",
+                format!("From version {old} to {}. Your history and settings stay.", version()),
+                "Update",
+            ),
+            None => (
+                "Install WhyLag?",
+                format!("Version {}, only for you. No administrator needed.", version()),
+                "Install",
+            ),
+        };
+        p.text(title, 26, true, p.theme.text);
+        p.space(4);
+        p.text(&text, 15, false, p.theme.soft);
+        p.space(18);
+        let steps = [
+            (icon::EYE, "Opens like any other program", "Press the Windows key and type WhyLag."),
+            (icon::FOLDER, "One fixed place", "You can delete the file you opened afterwards."),
+            (icon::DELETE, "Easy to remove", "In Windows Settings, under Installed apps."),
+        ];
+        p.card(|p| {
+            for (i, (icon, name, about)) in steps.into_iter().enumerate() {
+                if i > 0 {
+                    p.divider();
+                }
+                p.option(icon, name, about, 0, |_, _| {});
+            }
+        });
+        p.space(18);
+        let y = p.y;
+        p.button(button, Action::Install, self.state(Action::Install));
+        let next = p.buttons.last().map_or(0, |b| b.0.right) + p.px(8);
+        p.y = y;
+        p.button_at(next, "Not now", Action::NotNow, self.state(Action::NotNow));
+    }
+
+    /// How much time the charts show.
+    fn periods(&self, p: &mut Pen) {
+        let right = p.end(EDGE);
+        let r = RECT {
+            left: right - p.px(240),
+            top: p.y,
+            right,
+            bottom: p.y + p.px(34),
+        };
+        p.round(r, 10, p.theme.track);
+        let gap = p.px(3);
+        let width = (r.right - r.left - gap * 2) / 3;
+        for (i, minutes) in [1, 5, 10].into_iter().enumerate() {
+            let left = r.left + gap + width * i as i32;
+            let r = RECT {
+                left,
+                top: r.top + gap,
+                right: left + width,
+                bottom: r.bottom - gap,
+            };
+            let action = Action::Minutes(minutes);
+            let open = self.minutes == minutes;
+            p.tab(r, 14, &format!("{minutes} min"), action, open, self.state(action));
+        }
+    }
+
+    /// What each program uses now, or at the moment under the mouse.
+    fn programs(&self, p: &mut Pen, bottom: i32) {
+        let picked = p.cursor.and_then(|age| reading(&self.samples, age));
+        let (line, top) = (p.px(27), p.y);
+        let rows = ((bottom - top - p.px(80)) / line).clamp(1, LISTED as i32);
+        let card = RECT {
+            left: p.at(EDGE),
+            top,
+            right: p.end(EDGE),
+            bottom: top + p.px(80) + rows * line,
+        };
+        p.round(card, 12, p.theme.card);
+        let (left, right) = (p.at(EDGE + INSIDE), p.end(EDGE + INSIDE));
+        let title = match (picked, self.samples.last()) {
+            (Some(s), Some(last)) => {
+                let time = log::now().saturating_sub((last.t - s.t).round() as u64);
+                format!("Programs at {}", clock(time))
+            }
+            _ => "Programs now".into(),
+        };
+        let r = RECT {
+            left,
+            top: top + p.px(8),
+            right,
+            bottom: top + p.px(36),
+        };
+        p.label(&title, r, 15, true, p.theme.text, DT_LEFT);
+
+        let mut columns = vec![
+            (Part::Cpu, "CPU"),
+            (Part::Memory, "Memory"),
+            (Part::Graphics, "Graphics"),
+            (Part::Disk, "Disk"),
+        ];
+        let width = p.px(74);
+        // On a small screen, names matter more than the last column.
+        if right - left - width * 4 < p.px(130) {
+            columns.pop();
+        }
+        let names = right - width * columns.len() as i32;
+        let cell = |i: usize, top: i32| RECT {
+            left: names + width * i as i32,
+            top,
+            right: names + width * (i as i32 + 1),
+            bottom: top + line,
+        };
+        let head = r.bottom + p.px(2);
+        for (i, &(part, name)) in columns.iter().enumerate() {
+            let (hover, focus) = self.state(Action::Sort(part));
+            let color = match self.sort == part {
+                true => p.theme.parts[part as usize],
+                false if hover => p.theme.text,
+                false => p.theme.soft,
+            };
+            let r = cell(i, head);
+            p.label(name, r, 13, true, color, DT_RIGHT);
+            if focus {
+                p.outline(r, 6);
+            }
+            p.buttons.push((r, Action::Sort(part)));
+        }
+        let mut list: Vec<&Program> = picked
+            .or(self.samples.last())
+            .map_or(Vec::new(), |s| s.programs.iter().collect());
+        list.sort_by(|a, b| used(b, self.sort).total_cmp(&used(a, self.sort)));
+        for (i, program) in list.into_iter().take(rows as usize).enumerate() {
+            let top = head + line * (i as i32 + 1);
+            let r = RECT {
+                left,
+                top,
+                right: names,
+                bottom: top + line,
+            };
+            p.label(&program.name, r, 13, false, p.theme.text, DT_LEFT);
+            for (i, &(part, _)) in columns.iter().enumerate() {
+                let sorted = self.sort == part;
+                let color = if sorted { p.theme.text } else { p.theme.soft };
+                let text = used_text(program, part);
+                p.label(&text, cell(i, top), 13, sorted, color, DT_RIGHT);
+            }
+        }
+        p.y = card.bottom;
+    }
+
+    /// The last freezes, if there is room for them.
+    fn recent(&self, p: &mut Pen, bottom: i32) {
+        p.space(12);
+        let (top, line) = (p.y, p.px(48));
+        let fit = (bottom - top - p.px(48)) / line;
+        if fit < 1 {
+            return;
+        }
+        let shown = self.entries.len().min(fit as usize);
+        let card = RECT {
+            left: p.at(EDGE),
+            top,
+            right: p.end(EDGE),
+            bottom: top + p.px(48) + line * shown.max(1) as i32,
+        };
+        p.round(card, 12, p.theme.card);
+        let title = RECT {
+            left: p.at(EDGE + INSIDE),
+            top: top + p.px(8),
+            right: card.right,
+            bottom: top + p.px(36),
+        };
+        p.label("Recent freezes", title, 15, true, p.theme.text, DT_LEFT);
+        p.y = title.bottom + p.px(6);
+        if shown == 0 {
+            p.text("Nothing yet.", 13, false, p.theme.soft);
+        }
+        // Line the list up with the title.
+        let (left, wide, inset) = (p.left, p.wide, p.px(EDGE + INSIDE - PAD));
+        p.column(left + inset, wide - inset * 2);
+        let entries: Vec<&Entry> = self.entries.iter().rev().take(shown).collect();
+        self.rows_of(p, &entries);
+        p.column(left, wide);
+    }
+
+    /// Freezes per day in the last week.
+    fn week(&self, p: &mut Pen) {
+        const DAY: u64 = 24 * 3600;
+        let date = |unix: u64| {
+            let t = local(unix).1;
+            (t.wYear, t.wMonth, t.wDay)
+        };
+        let now = log::now();
+        let days: Vec<(usize, u16)> = (0..7)
+            .rev()
+            .map(|ago| {
+                let day = now.saturating_sub(ago * DAY);
+                let count = self.entries.iter().filter(|e| date(e.time) == date(day));
+                (count.count(), local(day).1.wDayOfWeek)
+            })
+            .collect();
+        let most = days.iter().map(|d| d.0).max().unwrap_or(0).max(1) as i32;
+        let r = RECT {
+            left: p.at(EDGE),
+            top: p.y,
+            right: p.end(EDGE),
+            bottom: p.y + p.px(118),
+        };
+        p.round(r, 12, p.theme.card);
+        let left = p.at(EDGE + INSIDE);
+        let width = (p.end(EDGE + INSIDE) - left) / 7;
+        for (i, (count, weekday)) in days.into_iter().enumerate() {
+            let left = left + width * i as i32;
+            let label = RECT {
+                left,
+                top: r.bottom - p.px(28),
+                right: left + width,
+                bottom: r.bottom - p.px(8),
+            };
+            let today = i == 6;
+            let ink = if today { p.theme.text } else { p.theme.soft };
+            const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            let name = NAMES.get(weekday as usize).unwrap_or(&"");
+            p.label(name, label, 12, today, ink, DT_CENTER);
+            let height = (p.px(48) * count as i32 / most).max(p.px(3));
+            let middle = left + width / 2;
+            let bar = RECT {
+                left: middle - p.px(11),
+                top: label.top - p.px(4) - height,
+                right: middle + p.px(11),
+                bottom: label.top - p.px(4),
+            };
+            let color = if count > 0 { p.theme.accent } else { p.theme.line };
+            p.round(bar, 4, color);
+            if count > 0 {
+                let above = RECT {
+                    left,
+                    top: bar.top - p.px(20),
+                    right: left + width,
+                    bottom: bar.top - p.px(2),
+                };
+                p.label(&count.to_string(), above, 12, true, p.theme.text, DT_CENTER);
+            }
+        }
+        p.y = r.bottom;
     }
 
     fn state(&self, action: Action) -> (bool, bool) {
@@ -445,7 +1046,7 @@ impl View {
     }
 
     fn tabs(&self, p: &mut Pen) {
-        let (left, right) = (p.px(EDGE), p.px(WIDTH - EDGE));
+        let (left, right) = (p.at(EDGE), p.end(EDGE));
         let r = RECT {
             left,
             top: p.y,
@@ -468,56 +1069,81 @@ impl View {
                 right: left + width,
                 bottom: r.bottom - gap,
             };
-            p.tab(r, name, action, self.page == page, self.state(action));
+            // The large window shows reports on the history page.
+            let beside = self.wide && (self.page, page) == (Page::Report, Page::History);
+            p.tab(r, 14, name, action, self.page == page || beside, self.state(action));
         }
         p.y = r.bottom;
     }
 
     fn live(&self, p: &mut Pen) {
-        let samples = &self.samples;
-        p.text("Watching now", 26, true, p.theme.text);
-        p.space(8);
+        self.headline(p);
+        p.space(14);
+        let tile = p.px(102);
+        p.tiles(&self.rows(), &self.samples, false, tile, |row| Some(self.note(row)));
+        p.space(10);
+        let text = "You can close this window. It keeps watching.";
+        p.under_charts(text, &self.samples, log::now());
+    }
+
+    fn headline(&self, p: &mut Pen) {
+        let (color, title, about) = condition(last_minute(&self.samples), p.theme);
+        p.status(color, title);
+        p.space(4);
         let shortcut = self.settings.shortcut();
-        if self.shortcut_ok {
-            let text = format!("Something froze? Press {shortcut} to see what caused it.");
-            p.text(&text, 15, false, p.theme.soft);
-        } else {
+        if !self.shortcut_ok {
             let text = format!(
                 "Another program already uses {shortcut}. Choose a different shortcut in Settings."
             );
-            p.text(&text, 15, false, p.theme.hot);
+            p.text(&text, 14, false, p.theme.hot);
+        } else if let Some(about) = about {
+            p.text(about, 14, false, p.theme.soft);
+        } else {
+            let text = format!("Something froze? Press {shortcut} to see why.");
+            p.text(&text, 14, false, p.theme.soft);
         }
-        p.space(20);
-
-        let now = samples.last();
-        let top = |list: fn(&Sample) -> &Vec<Usage>| now.and_then(|s| list(s).first());
-        let gb = |bytes: f64| bytes / (1u64 << 30) as f64;
-        for row in self.rows() {
-            p.chart(&row, samples, now.map_or(String::new(), row.show), false);
-            p.most(match row.name {
-                "CPU" => top(|s| &s.top_cpu).map(|u| format!("{}, {:.0}%", u.name, u.value)),
-                "Memory" => {
-                    top(|s| &s.top_ram).map(|u| format!("{}, {:.1} GB", u.name, gb(u.value)))
-                }
-                "Graphics" => top(|s| &s.top_gpu)
-                    .filter(|u| u.value >= 1.0)
-                    .map(|u| format!("{}, {:.0}%", u.name, u.value)),
-                "Disk" => top(|s| &s.top_io)
-                    .filter(|u| u.value >= 1e5)
-                    .map(|u| format!("{}, {:.1} MB/s", u.name, u.value / 1e6)),
-                _ => {
-                    p.space(4);
-                    continue;
-                }
-            });
-        }
-        p.space(2);
-        let text = "You can close this window. WhyLag keeps watching.";
-        p.under_charts(text, samples, log::now());
     }
 
-    fn report(&self, p: &mut Pen) {
+    /// The line under a live chart: who uses the most.
+    fn note(&self, row: &Row) -> (String, String) {
+        let now = self.samples.last();
+        let top = |list: fn(&Sample) -> &Vec<Usage>, least: f64, show: fn(f64) -> String| {
+            let most = now.and_then(|s| list(s).first());
+            most.filter(|u| u.value >= least)
+                .map_or(("Nothing much".into(), String::new()), |u| {
+                    (u.name.to_string(), show(u.value))
+                })
+        };
+        let percent = |v: f64| format!("{v:.0}%");
+        match row.part {
+                Part::Cpu => top(|s| &s.top_cpu, 0.0, percent),
+                Part::Memory => top(
+                    |s| &s.top_ram,
+                    0.0,
+                    |v| format!("{:.1} GB", v / (1u64 << 30) as f64),
+                ),
+                Part::Graphics => top(|s| &s.top_gpu, 1.0, percent),
+                Part::Disk => top(|s| &s.top_io, 1e5, |v| format!("{:.1} MB/s", v / 1e6)),
+                Part::Heat | Part::Internet => {
+                ("Highest".into(), row.peak(&self.samples))
+            }
+        }
+    }
+
+    /// With `bottom`, the charts grow to fill the large window.
+    fn report(&self, p: &mut Pen, bottom: Option<i32>) {
         let Some(report) = &self.report else { return };
+        if self.example {
+            p.text("This is only an example. Nothing froze.", 13, false, p.theme.soft);
+            p.space(8);
+        }
+        let copy = if self.copied { "Copied" } else { "Copy report" };
+        if bottom.is_some() && !self.example {
+            // At the top, where even a small screen has room.
+            let (y, left) = (p.y, p.end(PAD) - p.width(copy, 13, true) - p.px(28));
+            p.button_at(left, copy, Action::Copy, self.state(Action::Copy));
+            p.y = y;
+        }
         let samples = &self.samples;
         let (label, headline, note) = report.title();
         if let Some(label) = label {
@@ -543,116 +1169,276 @@ impl View {
             p.space(6);
         }
         p.space(14);
-        p.line();
-        p.space(18);
-        for row in self.rows() {
-            let peak = row.peak(samples);
-            p.chart(&row, samples, peak, true);
-        }
-        p.space(2);
-        let mut text = format!("The minute before {}.", moment(self.time));
+        let rows = self.rows();
+        let tile = match bottom {
+            Some(bottom) => p.tile_height(bottom - p.y - p.px(28), rows.len(), 64, 220),
+            None => p.px(84),
+        };
+        p.tiles(&rows, samples, true, tile, |_| None);
+        p.space(10);
+        let mut text = format!("Highest in the minute before {}.", moment(self.time));
         let froze = !frozen_times(samples).is_empty();
         let stuttered = samples.iter().any(|s| s.hitches.count > 0);
         text += match (froze, stuttered) {
-            (true, true) => " Colored: frozen or stuttering.",
-            (true, false) => " Colored: frozen.",
-            (false, true) => " Colored: stuttering.",
+            (true, true) => " Shaded: frozen or stuttering.",
+            (true, false) => " Shaded: frozen.",
+            (false, true) => " Shaded: stuttering.",
             (false, false) => "",
         };
         p.under_charts(&text, samples, self.time);
+        if self.example || bottom.is_some() {
+            return;
+        }
         p.space(14);
-        let text = if self.copied { "Copied" } else { "Copy report" };
-        p.button(text, Action::Copy, self.state(Action::Copy));
+        p.button(copy, Action::Copy, self.state(Action::Copy));
     }
 
-    fn history(&self, p: &mut Pen) {
-        p.text("Past freezes", 26, true, p.theme.text);
-        p.space(8);
-        let text = if self.entries.is_empty() {
-            "Nothing yet. When something freezes, it shows up here.".to_string()
-        } else if let Some((name, count)) = log::repeat_offender(&self.entries, log::now()) {
-            format!("{name} came up {count} times in the last 7 days.")
-        } else {
-            "No program came up more than once in the last 7 days.".into()
+    /// Pills next to each other, of which one is open.
+    fn pills(&self, p: &mut Pen, r: RECT, size: i32, items: &[(&str, Action, bool)]) {
+        let gap = p.px(3);
+        let width = (r.right - r.left - gap * 2) / items.len() as i32;
+        for (i, &(name, action, open)) in items.iter().enumerate() {
+            let left = r.left + gap + width * i as i32;
+            let r = RECT {
+                left,
+                top: r.top + gap,
+                right: left + width,
+                bottom: r.bottom - gap,
+            };
+            p.tab(r, size, name, action, open, self.state(action));
+        }
+    }
+
+    /// Pills over the whole column, below the title of a page.
+    fn parts(&self, p: &mut Pen, items: &[(&str, Action, bool)]) {
+        let r = RECT {
+            left: p.at(EDGE),
+            top: p.y,
+            right: p.end(EDGE),
+            bottom: p.y + p.px(34),
         };
-        p.text(&text, 15, false, p.theme.soft);
-        p.space(18);
-        if !self.entries.is_empty() {
-            p.card(|p| {
-                p.space(10);
-                for e in self.entries.iter().rev().take(SHOWN) {
-                    let name = if e.name.is_empty() {
-                        "Not sure"
-                    } else {
-                        &e.name
-                    };
-                    let how = if e.auto { ", noticed by WhyLag" } else { "" };
-                    let open = Action::Open(e.time);
-                    let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
-                    p.entry(name, &format!("{}{how}", e.cause.text()), &when(e.time), open);
-                }
-            });
-            p.space(14);
-            let action = Action::ClearHistory;
-            p.button("Clear history", action, self.state(action));
+        p.round(r, 10, p.theme.track);
+        self.pills(p, r, 13, items);
+        p.y = r.bottom;
+    }
+
+    fn button_row(&self, p: &mut Pen, items: &[(&str, Action)]) {
+        let (top, mut left) = (p.y, p.at(PAD));
+        for &(name, action) in items {
+            p.y = top;
+            p.button_at(left, name, action, self.state(action));
+            left = p.buttons.last().map_or(left, |b| b.0.right) + p.px(8);
+        }
+    }
+
+    /// With `bottom`, as many rows as fit above it.
+    fn history(&self, p: &mut Pen, bottom: Option<i32>) {
+        p.text("History", 26, true, p.theme.text);
+        p.space(12);
+        let items = [
+            ("Freezes", Action::List(0), self.list == 0),
+            ("Programs", Action::List(1), self.list == 1),
+            ("Games", Action::List(2), self.list == 2),
+        ];
+        self.parts(p, &items);
+        p.space(14);
+        match self.list {
+            0 => self.freezes(p, bottom),
+            1 => self.offenders(p, bottom),
+            _ => self.games(p, bottom),
+        }
+    }
+
+    /// How many rows fit, with room for `below` under them.
+    fn fitting(&self, p: &Pen, bottom: Option<i32>, below: i32) -> usize {
+        bottom.map_or(SHOWN, |bottom| {
+            ((bottom - p.y - p.px(10 + below)) / p.px(48)).max(1) as usize
+        })
+    }
+
+    fn freezes(&self, p: &mut Pen, bottom: Option<i32>) {
+        let wanted = |e: &&Entry| self.filter.as_ref().is_none_or(|name| e.name == *name);
+        let all: Vec<&Entry> = self.entries.iter().rev().filter(wanted).collect();
+        let text = match &self.filter {
+            _ if self.entries.is_empty() => {
+                "Nothing yet. When something freezes, it shows up here.".to_string()
+            }
+            Some(name) => format!("Only {name}."),
+            None => match log::repeat_offender(&self.entries, log::now()) {
+                Some((name, count)) => format!("{name} came up {count} times in the last 7 days."),
+                None => "No program came up more than once in the last 7 days.".into(),
+            },
+        };
+        p.text(&text, 14, false, p.theme.soft);
+        p.space(14);
+        if self.entries.is_empty() {
+            return;
+        }
+        if bottom.is_some() && self.filter.is_none() {
+            self.week(p);
             p.space(12);
         }
-        let text = if self.saved.is_empty() {
-            "This list is only on this PC."
-        } else {
-            "Click a freeze to see its report. This list is only on this PC."
-        };
-        p.text(text, 12, false, p.theme.soft);
+        let fit = self.fitting(p, bottom, 14 + 30 + 12 + 18);
+        let from = if self.from < all.len() { self.from } else { 0 };
+        let shown: Vec<&Entry> = all.iter().skip(from).take(fit).copied().collect();
+        p.card(|p| {
+            p.space(10);
+            self.rows_of(p, &shown);
+        });
+        let mut buttons = Vec::new();
+        if self.filter.is_some() {
+            buttons.push(("Show all", Action::AllFreezes));
+        }
+        if from > 0 {
+            buttons.push(("Newer", Action::From(from.saturating_sub(fit))));
+        }
+        if from + fit < all.len() {
+            buttons.push(("Older", Action::From(from + fit)));
+        }
+        if !buttons.is_empty() {
+            p.space(14);
+            self.button_row(p, &buttons);
+        }
+        p.space(12);
+        p.text("Click a freeze to see its report.", 12, false, p.theme.soft);
     }
 
-    fn settings(&self, p: &mut Pen) {
-        p.text("Settings", 26, true, p.theme.text);
+    /// Which programs came up most often.
+    fn offenders(&self, p: &mut Pen, bottom: Option<i32>) {
+        let list = log::offenders(&self.entries);
+        if list.is_empty() {
+            let text = "Nothing yet. Programs that froze or caused a freeze show up here.";
+            return p.text(text, 14, false, p.theme.soft);
+        }
+        p.text("Programs that froze or caused a freeze.", 14, false, p.theme.soft);
         p.space(14);
-        let notice = if self.settings.auto {
-            "A small notice once you left the game."
-        } else {
-            "Works only with \"Notice freezes by itself\"."
-        };
-        let switches = [
-            (
-                icon::POWER,
-                "Start with Windows",
-                "Starts quietly, without this window.",
-                Action::ToggleStartup,
-            ),
-            (
-                icon::GLOBE,
-                "Check the internet",
-                "Only pings your router and 1.1.1.1.",
-                Action::ToggleNet,
-            ),
-            (
-                icon::PAUSE,
-                "Notice freezes by itself",
-                "Adds them to History quietly.",
-                Action::ToggleAuto,
-            ),
-            (
-                icon::STOPWATCH,
-                "Notice short stutters",
-                "Times the game, changes nothing in it.",
-                Action::ToggleStutter,
-            ),
-            (icon::BELL, "Tell me after a freeze", notice, Action::ToggleNotify),
-        ];
+        let fit = self.fitting(p, bottom, 12 + 18);
         p.card(|p| {
-            for (i, (icon, name, about, action)) in switches.into_iter().enumerate() {
-                if i > 0 {
-                    p.divider();
-                }
-                let width = p.px(44);
-                p.option(icon, name, about, width, |p, r| {
-                    p.switch(r, self.knob(action), action, self.state(action));
-                });
+            p.space(10);
+            for o in list.iter().take(fit) {
+                let open = Action::Program(o.time);
+                let about = match o.cause {
+                    Cause::Unknown => format!("Mostly unknown. Last on {}", when(o.time)),
+                    cause => format!("Mostly: {}. Last on {}", cause.text(), when(o.time)),
+                };
+                let count = match o.count {
+                    1 => "once".to_string(),
+                    n => format!("{n} times"),
+                };
+                let color = color_of(o.cause, p.theme);
+                p.entry(color, &o.name, &about, &count, Some((open, self.state(open))), false);
             }
         });
         p.space(12);
+        p.text("Click a program to see its freezes.", 12, false, p.theme.soft);
+    }
 
+    /// How the last games went.
+    fn games(&self, p: &mut Pen, bottom: Option<i32>) {
+        if self.games.is_empty() {
+            let text = if self.settings.games {
+                "Nothing yet. Play a game for a few minutes, and once you close it, its summary \
+                 shows up here."
+            } else {
+                "Turned off. Turn on \"Remember games\" in Settings."
+            };
+            return p.text(text, 14, false, p.theme.soft);
+        }
+        p.text("How each game went, once you closed it.", 14, false, p.theme.soft);
+        p.space(14);
+        let fit = self.fitting(p, bottom, 0);
+        p.card(|p| {
+            p.space(10);
+            for g in self.games.iter().rev().take(fit) {
+                let color = match (g.freezes, g.stutters) {
+                    (0, 0) => p.theme.good,
+                    (0, _) => p.theme.accent,
+                    _ => p.theme.hot,
+                };
+                p.entry(color, &g.name, &g.about(), &when(g.time), None, false);
+            }
+        });
+    }
+
+    fn rows_of(&self, p: &mut Pen, entries: &[&Entry]) {
+        for e in entries {
+            let name = if e.name.is_empty() {
+                "Not sure"
+            } else {
+                &e.name
+            };
+            let how = if e.auto { ", noticed by itself" } else { "" };
+            let open = Action::Open(e.time);
+            let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
+            let cause = format!("{}{how}", e.cause.text());
+            // The large window shows the report next to the list.
+            let shown = self.wide && self.report.is_some() && self.time == e.time;
+            p.entry(color_of(e.cause, p.theme), name, &cause, &when(e.time), open, shown);
+        }
+    }
+
+    /// One group of settings, chosen above.
+    fn settings(&self, p: &mut Pen) {
+        p.text("Settings", 26, true, p.theme.text);
+        p.space(12);
+        let items = [
+            (GROUPS[0], Action::Group(0), self.group == 0),
+            (GROUPS[1], Action::Group(1), self.group == 1),
+            (GROUPS[2], Action::Group(2), self.group == 2),
+            (GROUPS[3], Action::Group(3), self.group == 3),
+        ];
+        self.parts(p, &items);
+        p.space(12);
+        self.group(p, self.group);
+    }
+
+    fn group(&self, p: &mut Pen, group: u8) {
+        match group {
+            0 => self.general(p),
+            1 => self.watching(p),
+            2 => self.notices(p),
+            _ => self.data(p),
+        }
+    }
+
+    fn toggle(&self, p: &mut Pen, icon: &str, name: &str, about: &str, action: Action) {
+        let width = p.px(44);
+        p.option(icon, name, about, width, |p, r| {
+            p.switch(r, self.knob(action), action, self.state(action));
+        });
+    }
+
+    fn choice(
+        &self,
+        p: &mut Pen,
+        icon: &str,
+        name: &str,
+        about: &str,
+        items: &[(&str, Action, bool)],
+    ) {
+        let width = p.px(54) * items.len() as i32 + p.px(6);
+        p.option(icon, name, about, width, |p, r| {
+            let r = RECT {
+                top: r.top - p.px(2),
+                bottom: r.bottom + p.px(2),
+                ..r
+            };
+            p.round(r, 9, p.theme.line);
+            self.pills(p, r, 12, items);
+        });
+    }
+
+    fn command(&self, p: &mut Pen, icon: &str, name: &str, about: &str, button: &str, action: Action) {
+        let width = p.width(button, 13, true) + p.px(28);
+        p.option(icon, name, about, width, |p, r| {
+            let y = p.y;
+            p.y = r.top - p.px(2);
+            p.button_at(r.left, button, action, self.state(action));
+            p.y = y;
+        });
+    }
+
+    fn general(&self, p: &mut Pen) {
         let shortcut = self.settings.shortcut();
         let about = if self.capturing {
             "Press the new keys now, with Ctrl or Alt. Esc cancels."
@@ -666,19 +1452,162 @@ impl View {
         } else {
             shortcut.split('+').collect()
         };
-        let action = Action::ChangeShortcut;
         p.card(|p| {
-            let width = p.keys_width(&keys);
+            let about = "Starts quietly, without this window.";
+            self.toggle(p, icon::POWER, "Start with Windows", about, Action::ToggleStartup);
+            p.divider();
+            let about = "While it is small.";
+            self.toggle(p, icon::PIN, "Stay on top of other windows", about, Action::ToggleTop);
+            p.divider();
+            let theme = self.settings.theme;
+            let items = [
+                ("Auto", Action::Theme(0), theme == 0),
+                ("Light", Action::Theme(1), theme == 1),
+                ("Dark", Action::Theme(2), theme == 2),
+            ];
+            self.choice(p, icon::BRIGHTNESS, "Colors", "Auto follows Windows.", &items);
+        });
+        p.space(12);
+        p.card(|p| {
+            let (width, action) = (p.keys_width(&keys), Action::ChangeShortcut);
             p.option(icon::KEYBOARD, "Shortcut", about, width, |p, r| {
                 p.keys(r, &keys, self.capturing, action, self.state(action));
             });
         });
         p.space(16);
-        let action = Action::Exit;
-        p.button("Exit WhyLag", action, self.state(action));
+        self.button_row(p, &[("How it works", Action::Welcome), ("Exit", Action::Exit)]);
         p.space(12);
-        let version = concat!("WhyLag ", env!("CARGO_PKG_VERSION"));
-        p.text(version, 12, false, p.theme.soft);
+        let version = format!("WhyLag? {}", version());
+        p.text(&version, 12, false, p.theme.soft);
+    }
+
+    fn watching(&self, p: &mut Pen) {
+        p.card(|p| {
+            let about = "Adds them to History quietly.";
+            self.toggle(p, icon::PAUSE, "Notice freezes by itself", about, Action::ToggleAuto);
+            p.divider();
+            let about = "Times the game, changes nothing in it.";
+            self.toggle(p, icon::STOPWATCH, "Notice short stutters", about, Action::ToggleStutter);
+            p.divider();
+            let least = self.settings.stutter_ms;
+            let items = [
+                ("100", Action::StutterMs(100), least == 100),
+                ("150", Action::StutterMs(150), least == 150),
+                ("250", Action::StutterMs(250), least == 250),
+            ];
+            let about = "In milliseconds.";
+            self.choice(p, icon::SLIDERS, "Shortest stutter", about, &items);
+        });
+        p.space(12);
+        p.card(|p| {
+            let about = "How long you played and how it went.";
+            self.toggle(p, icon::GAME, "Remember games", about, Action::ToggleGames);
+            p.divider();
+            let about = "Only pings your router and 1.1.1.1.";
+            self.toggle(p, icon::GLOBE, "Check the internet", about, Action::ToggleNet);
+        });
+    }
+
+    fn notices(&self, p: &mut Pen) {
+        p.card(|p| {
+            let about = if self.settings.auto {
+                "A small notice once you left the game."
+            } else {
+                "Works only with \"Notice freezes by itself\"."
+            };
+            self.toggle(p, icon::BELL, "Tell me after a freeze", about, Action::ToggleNotify);
+            p.divider();
+            let about = "Before it makes the PC slow.";
+            self.toggle(p, Part::Memory.icon(), "Warn when memory is full", about, Action::ToggleWarnMemory);
+            p.divider();
+            let about = "When it slows down. NVIDIA only.";
+            self.toggle(p, Part::Heat.icon(), "Warn about a hot graphics card", about, Action::ToggleWarnHeat);
+            p.divider();
+            let about = "Time played, heat, freezes and stutters.";
+            self.toggle(p, icon::GAME, "Sum up after a game", about, Action::ToggleSumUp);
+            p.divider();
+            self.toggle(p, icon::SOUND, "Sound", "Notices make a sound.", Action::ToggleSound);
+        });
+    }
+
+    fn data(&self, p: &mut Pen) {
+        p.card(|p| {
+            let days = self.settings.keep_days;
+            let items = [
+                ("30 days", Action::Keep(30), days == 30),
+                ("90 days", Action::Keep(90), days == 90),
+                ("All", Action::Keep(0), days == 0),
+            ];
+            self.choice(p, icon::CLOCK, "Keep history", "Older ones are deleted.", &items);
+            p.divider();
+            let about = "Freezes, reports, games and settings.";
+            self.command(p, icon::FOLDER, "Your files", about, "Open", Action::Folder);
+            p.divider();
+            let about = "Freezes, reports and games.";
+            self.command(p, icon::DELETE, "Clear history", about, "Clear", Action::ClearHistory);
+        });
+        p.space(12);
+        p.text("Everything stays on this PC.", 12, false, p.theme.soft);
+    }
+}
+
+fn color_of(cause: Cause, theme: &Theme) -> COLORREF {
+    Part::behind(cause).map_or(theme.bar, |part| theme.parts[part as usize])
+}
+
+/// How the PC is doing: a color, a title, and what to say about it.
+fn condition(
+    samples: &[Sample],
+    theme: &Theme,
+) -> (COLORREF, &'static str, Option<&'static str>) {
+    /// Shorter peaks are normal, so look at the average of a few seconds.
+    const LAST: usize = 5;
+    let Some(now) = samples.last() else {
+        return (theme.bar, "Starting", None);
+    };
+    if now.hung.is_some() {
+        return (theme.hot, "Something is frozen", None);
+    }
+    let last = &samples[samples.len().saturating_sub(LAST)..];
+    let busy = |value: fn(&Sample) -> f64| {
+        last.len() == LAST && last.iter().map(value).sum::<f64>() / LAST as f64 >= HOT
+    };
+    if busy(Sample::mem_percent) {
+        let about = "Close programs you do not need to free some.";
+        (theme.hot, "Memory is almost full", Some(about))
+    } else if busy(|s| s.cpu) {
+        (theme.hot, "The CPU is very busy", None)
+    } else if busy(Sample::disk_percent) {
+        (theme.hot, "The disk is very busy", None)
+    } else if !frozen_times(samples).is_empty() {
+        (theme.accent, "Something just froze", None)
+    } else if busy(Sample::gpu_percent) {
+        let about = "The graphics card is fully used, which is normal in games.";
+        (theme.good, "All smooth", Some(about))
+    } else {
+        (theme.good, "All smooth", None)
+    }
+}
+
+/// How much of one thing a program uses.
+fn used(program: &Program, part: Part) -> f64 {
+    match part {
+        Part::Memory => program.ram,
+        Part::Graphics => program.gpu,
+        Part::Disk => program.io,
+        _ => program.cpu,
+    }
+}
+
+fn used_text(program: &Program, part: Part) -> String {
+    const GB: f64 = (1u64 << 30) as f64;
+    const MB: f64 = (1u64 << 20) as f64;
+    match (part, used(program, part)) {
+        (Part::Memory, v) if v >= GB => format!("{:.1} GB", v / GB),
+        (Part::Memory, v) if v >= MB => format!("{:.0} MB", v / MB),
+        (Part::Disk, v) if v >= 1e5 => format!("{:.1} MB/s", v / 1e6),
+        (Part::Cpu | Part::Graphics, v) if v >= 0.5 => format!("{v:.0}%"),
+        _ => "-".into(),
     }
 }
 
@@ -698,20 +1627,32 @@ fn net_text(s: &Sample) -> String {
 /// One chart.
 struct Row {
     name: &'static str,
-    /// Bar height, 0-100.
+    part: Part,
+    /// Chart height, 0-100.
     value: fn(&Sample) -> f64,
     show: fn(&Sample) -> String,
 }
 
 impl Row {
     fn percent(name: &'static str, value: fn(&Sample) -> f64) -> Self {
-        let show: fn(&Sample) -> String = match name {
-            "CPU" => |s| format!("{:.0}%", s.cpu),
-            "Memory" => |s| format!("{:.0}%", s.mem_percent()),
-            "Graphics" => |s| format!("{:.0}%", s.gpu_percent()),
-            _ => |s| format!("{:.0}%", s.disk_percent()),
+        let (part, show): (_, fn(&Sample) -> String) = match name {
+            "CPU" => (Part::Cpu, |s| format!("{:.0}%", s.cpu)),
+            "Memory" => (Part::Memory, |s| format!("{:.0}%", s.mem_percent())),
+            "Graphics" => (Part::Graphics, |s| format!("{:.0}%", s.gpu_percent())),
+            _ => (Part::Disk, |s| format!("{:.0}%", s.disk_percent())),
         };
-        Self { name, value, show }
+        Self {
+            name,
+            part,
+            value,
+            show,
+        }
+    }
+
+    /// Whether a value is a warning. Games use the whole graphics card, so that
+    /// is none.
+    fn hot(&self, value: f64) -> bool {
+        value >= HOT && self.part != Part::Graphics
     }
 
     fn highest<'a>(&self, samples: &'a [Sample]) -> Option<&'a Sample> {
@@ -722,11 +1663,19 @@ impl Row {
 
     fn peak(&self, samples: &[Sample]) -> String {
         match self.highest(samples) {
-            Some(s) if s.net.is_some_and(|n| n.ms.is_none()) && self.name == "Internet" => {
+            Some(s) if s.net.is_some_and(|n| n.ms.is_none()) && self.part == Part::Internet => {
                 "dropped".into()
             }
-            Some(s) => format!("peak {}", (self.show)(s)),
+            Some(s) => (self.show)(s),
             None => String::new(),
+        }
+    }
+
+    /// The highest reading, as written in a copied report.
+    fn report(&self, samples: &[Sample]) -> String {
+        match self.peak(samples) {
+            text if text.is_empty() || text == "dropped" => text,
+            text => format!("peak {text}"),
         }
     }
 }
@@ -734,34 +1683,50 @@ impl Row {
 /// Where the charts are in the window.
 #[derive(Default)]
 struct Charts {
-    area: RECT,
-    /// Width of one second.
-    step: i32,
+    places: Vec<RECT>,
+    /// Seconds in each of them.
+    span: i32,
 }
 
 impl Charts {
-    /// Which second is at this point, 0 for the oldest.
-    fn second_at(&self, at: POINT) -> Option<i32> {
-        let a = &self.area;
-        let inside = (a.left..a.right).contains(&at.x) && (a.top..a.bottom).contains(&at.y);
-        (inside && self.step > 0).then(|| (at.x - a.left) / self.step)
+    /// How many seconds before the end this point is.
+    fn age_at(&self, at: POINT) -> Option<i32> {
+        let inside =
+            |r: &&RECT| (r.left..r.right).contains(&at.x) && (r.top..r.bottom).contains(&at.y);
+        let r = self.places.iter().find(inside)?;
+        Some(self.span - 1 - (at.x - r.left) * self.span / (r.right - r.left))
     }
 }
 
-const SECONDS: i32 = HISTORY_SECS as i32;
-
-/// The seconds of a chart that lie between two times.
-fn seconds(samples: &[Sample], from: f64, to: f64) -> std::ops::Range<i32> {
+/// The seconds of a chart of this length that lie between two times.
+fn seconds(span: i32, samples: &[Sample], from: f64, to: f64) -> std::ops::Range<i32> {
     let now = samples.last().map_or(0.0, |s| s.t);
-    let end = (SECONDS - (now - to).round() as i32).min(SECONDS);
+    let end = (span - (now - to).round() as i32).min(span);
     (end - ((to - from).round() as i32).max(1)).max(0)..end
 }
 
-/// The reading shown at one second of a chart.
-fn reading(samples: &[Sample], second: i32) -> Option<&Sample> {
+/// The height of a chart at a point between two seconds. The line is smooth,
+/// but it goes through every reading and never above or below its neighbors.
+fn between(values: &[f64], at: f64) -> f64 {
+    let at = at.clamp(0.0, (values.len() - 1) as f64);
+    let i = at as usize;
+    let part = at - i as f64;
+    let value = |i: usize| values[i.min(values.len() - 1)];
+    let (a, b, c, d) = (value(i.saturating_sub(1)), value(i), value(i + 1), value(i + 2));
+    let curve = b
+        + 0.5
+            * part
+            * (c - a
+                + part * (2.0 * a - 5.0 * b + 4.0 * c - d + part * (3.0 * (b - c) + d - a)));
+    curve.clamp(b.min(c), b.max(c))
+}
+
+/// The reading from this many seconds before the last one.
+fn reading(samples: &[Sample], age: i32) -> Option<&Sample> {
+    const ALL: i32 = HISTORY_SECS as i32 + 1;
     samples
         .iter()
-        .rfind(|s| seconds(samples, s.t - s.dt, s.t).contains(&second))
+        .rfind(|s| seconds(ALL, samples, s.t - s.dt, s.t).contains(&(ALL - 1 - age)))
 }
 
 /// Local date and time, such as "Dec 26, 04:15".
@@ -773,6 +1738,12 @@ fn when(unix: u64) -> String {
 /// The same with seconds.
 fn moment(unix: u64) -> String {
     format!("{}:{:02}", when(unix), local(unix).1.wSecond)
+}
+
+/// Only the time of day.
+fn clock(unix: u64) -> String {
+    let t = local(unix).1;
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
 
 fn local(unix: u64) -> (&'static str, SYSTEMTIME) {
@@ -814,6 +1785,11 @@ struct Pen<'a> {
     theme: &'static Theme,
     draw: bool,
     y: i32,
+    /// The column being filled, in pixels.
+    left: i32,
+    wide: i32,
+    /// Seconds in each chart.
+    span: i32,
     fonts: Vec<(i32, Face, HFONT)>,
     original: Option<HGDIOBJ>,
     buttons: Vec<(RECT, Action)>,
@@ -832,6 +1808,9 @@ impl Pen<'_> {
             theme,
             draw,
             y: 0,
+            left: 0,
+            wide: (WIDTH * dpi as i32 + 48) / 96,
+            span: REPORT_SECS as i32,
             fonts: Vec::new(),
             original: None,
             buttons: Vec::new(),
@@ -842,6 +1821,37 @@ impl Pen<'_> {
 
     fn px(&self, v: i32) -> i32 {
         (v * self.dpi + 48) / 96
+    }
+
+    fn column(&mut self, left: i32, wide: i32) {
+        (self.left, self.wide) = (left, wide);
+    }
+
+    /// A distance from the left side of the column.
+    fn at(&self, v: i32) -> i32 {
+        self.left + self.px(v)
+    }
+
+    /// A distance from the right side of the column.
+    fn end(&self, v: i32) -> i32 {
+        self.left + self.wide - self.px(v)
+    }
+
+    fn app_icon(&mut self, size: i32) {
+        let size = self.px(size);
+        if self.draw {
+            unsafe {
+                if let Ok(module) = GetModuleHandleW(None) {
+                    let id = PCWSTR(1 as _);
+                    let icon = LoadImageW(Some(module.into()), id, IMAGE_ICON, size, size, LR_SHARED);
+                    if let Ok(icon) = icon {
+                        let (x, y, icon) = (self.at(PAD), self.y, HICON(icon.0));
+                        let _ = DrawIconEx(self.dc, x, y, icon, size, size, 0, None, DI_NORMAL);
+                    }
+                }
+            }
+        }
+        self.y += size;
     }
 
     fn space(&mut self, v: i32) {
@@ -919,9 +1929,9 @@ impl Pen<'_> {
             self.pixels = pixels;
             self.buttons.truncate(buttons);
             let r = RECT {
-                left: self.px(EDGE),
+                left: self.at(EDGE),
                 top,
-                right: self.px(WIDTH - EDGE),
+                right: self.end(EDGE),
                 bottom: self.y,
             };
             self.round(r, 12, self.theme.card);
@@ -933,9 +1943,9 @@ impl Pen<'_> {
     /// A thin line between two rows of a card.
     fn divider(&mut self) {
         let r = RECT {
-            left: self.px(EDGE + INSIDE + 34),
+            left: self.at(EDGE + INSIDE + 34),
             top: self.y,
-            right: self.px(WIDTH - EDGE),
+            right: self.end(EDGE),
             bottom: self.y + self.px(1).max(1),
         };
         self.fill(r, self.theme.line);
@@ -982,7 +1992,7 @@ impl Pen<'_> {
     }
 
     fn text(&mut self, text: &str, size: i32, bold: bool, color: COLORREF) {
-        let (left, right) = (self.px(PAD), self.px(WIDTH - PAD));
+        let (left, right) = (self.at(PAD), self.end(PAD));
         self.text_in(left, right, text, size, bold, color);
     }
 
@@ -1034,7 +2044,20 @@ impl Pen<'_> {
         }
     }
 
+    /// An icon at the left of a box.
+    fn symbol(&mut self, icon: &str, mut r: RECT, size: i32, color: COLORREF) {
+        if self.draw {
+            self.face(size, Face::Icons, color);
+            let mut units: Vec<u16> = icon.encode_utf16().collect();
+            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT;
+            unsafe { DrawTextW(self.dc, &mut units, &mut r, format) };
+        }
+    }
+
     fn width(&mut self, text: &str, size: i32, bold: bool) -> i32 {
+        if text.is_empty() {
+            return 0; // Windows would read past the end of an empty text
+        }
         self.font(size, bold, self.theme.text);
         let mut units: Vec<u16> = text.encode_utf16().collect();
         let mut r = RECT::default();
@@ -1058,6 +2081,7 @@ impl Pen<'_> {
     fn tab(
         &mut self,
         r: RECT,
+        size: i32,
         name: &str,
         action: Action,
         open: bool,
@@ -1071,7 +2095,7 @@ impl Pen<'_> {
         } else {
             self.theme.soft
         };
-        self.label(name, r, 14, true, color, DT_CENTER);
+        self.label(name, r, size, true, color, DT_CENTER);
         if focus {
             self.outline(r, 7);
         }
@@ -1158,7 +2182,10 @@ impl Pen<'_> {
     }
 
     fn button(&mut self, text: &str, action: Action, state: (bool, bool)) {
-        let left = self.px(PAD);
+        self.button_at(self.at(PAD), text, action, state);
+    }
+
+    fn button_at(&mut self, left: i32, text: &str, action: Action, state: (bool, bool)) {
         let right = left + self.width(text, 13, true) + self.px(28);
         let r = RECT {
             left,
@@ -1193,24 +2220,19 @@ impl Pen<'_> {
     ) {
         self.space(11);
         let top = self.y;
-        let left = self.px(EDGE + INSIDE);
-        let right = self.px(WIDTH - EDGE - INSIDE);
+        let left = self.at(EDGE + INSIDE);
+        let right = self.end(EDGE + INSIDE);
         let (from, to) = (left + self.px(34), right - width - self.px(14));
         self.text_in(from, to, name, 15, true, self.theme.text);
         self.text_in(from, to, about, 13, false, self.theme.soft);
         let bottom = self.y;
-        if self.draw {
-            self.face(18, Face::Icons, self.theme.accent);
-            let mut units: Vec<u16> = icon.encode_utf16().collect();
-            let mut r = RECT {
-                left,
-                top,
-                right: from,
-                bottom,
-            };
-            let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT;
-            unsafe { DrawTextW(self.dc, &mut units, &mut r, format) };
-        }
+        let r = RECT {
+            left,
+            top,
+            right: from,
+            bottom,
+        };
+        self.symbol(icon, r, 18, self.theme.accent);
         let height = self.px(26);
         let top = top + (bottom - top - height) / 2;
         control(
@@ -1225,15 +2247,36 @@ impl Pen<'_> {
         self.space(12);
     }
 
+    /// A dot in the color of the state, and its title.
+    fn status(&mut self, color: COLORREF, title: &str) {
+        let (left, top) = (self.at(PAD), self.y);
+        self.text_in(left + self.px(24), self.end(PAD), title, 26, true, self.theme.text);
+        let size = self.px(12);
+        let top = top + (self.y - top - size) / 2 + self.px(1);
+        self.dot(left, top, size, color);
+    }
+
+    fn dot(&mut self, left: i32, top: i32, size: i32, color: COLORREF) {
+        let r = RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
+        self.shape(r, size as f32 / 2.0, None, color);
+    }
+
     /// One past freeze. With a report, a click opens it.
     fn entry(
         &mut self,
+        color: COLORREF,
         name: &str,
         cause: &str,
         when: &str,
         open: Option<(Action, (bool, bool))>,
+        shown: bool,
     ) {
-        let (left, right) = (self.px(PAD), self.px(WIDTH - PAD));
+        let (left, right) = (self.at(PAD), self.end(PAD));
         let middle = right - self.px(110);
         let (top, half) = (self.y, self.px(20));
         if let Some((action, (hover, focus))) = open {
@@ -1244,14 +2287,17 @@ impl Pen<'_> {
                 right: right + m,
                 bottom: top + half * 2 + self.px(3),
             };
-            if hover {
-                self.round(r, 8, self.theme.line);
+            if hover || shown {
+                self.round(r, 8, if shown { self.theme.raised } else { self.theme.line });
             }
             if focus {
                 self.outline(r, 8);
             }
             self.buttons.push((r, action));
         }
+        let size = self.px(8);
+        self.dot(left, top + (half - size) / 2 + self.px(1), size, color);
+        let left = left + self.px(18);
         let first = RECT {
             left,
             top,
@@ -1282,43 +2328,12 @@ impl Pen<'_> {
         self.space(10);
     }
 
-    fn line(&mut self) {
-        let (left, right) = (self.px(PAD), self.px(WIDTH - PAD));
-        let bottom = self.y + self.px(1).max(1);
-        self.fill(
-            RECT {
-                left,
-                top: self.y,
-                right,
-                bottom,
-            },
-            self.theme.line,
-        );
-        self.y = bottom;
-    }
-
-    /// The program using the most, in one line under its chart.
-    fn most(&mut self, text: Option<String>) {
-        self.y -= self.px(6);
-        let (left, right) = (self.px(PAD + 68), self.px(WIDTH - PAD));
-        let r = RECT {
-            left,
-            top: self.y,
-            right,
-            bottom: self.y + self.px(18),
-        };
-        let text = text.map_or("Nothing much".into(), |t| format!("Most: {t}"));
-        self.label(&text, r, 12, false, self.theme.soft, DT_LEFT);
-        self.y = r.bottom;
-        self.space(10);
-    }
-
     /// One line under the charts, or the time under the mouse.
     fn under_charts(&mut self, text: &str, samples: &[Sample], end: u64) {
         let r = RECT {
-            left: self.px(PAD),
+            left: self.at(PAD),
             top: self.y,
-            right: self.px(WIDTH - PAD),
+            right: self.end(PAD),
             bottom: self.y + self.px(18),
         };
         let picked = self.cursor.and_then(|c| reading(samples, c));
@@ -1334,94 +2349,218 @@ impl Pen<'_> {
         self.y = r.bottom;
     }
 
-    /// One row: name, a bar per second for the last minute, and a number. The
-    /// number is `text`, or the reading under the mouse.
-    fn chart(&mut self, row: &Row, samples: &[Sample], text: String, peak: bool) {
-        let height = self.px(28);
-        let (top, bottom) = (self.y, self.y + height);
-        if self.draw {
-            let right = self.px(WIDTH - PAD);
-            let r = RECT {
-                left: self.px(PAD),
-                top,
-                right: self.px(PAD + 64),
-                bottom,
-            };
-            self.label(row.name, r, 13, false, self.theme.text, DT_LEFT);
-            let picked = self.cursor.and_then(|c| reading(samples, c));
-            let shown = match (picked, peak) {
-                (Some(s), _) => Some(s),
-                (None, true) => row.highest(samples),
-                (None, false) => samples.last(),
-            };
-            let color = match shown {
-                Some(s) if (row.value)(s) >= HOT => self.theme.hot,
-                _ if picked.is_some() => self.theme.text,
-                _ => self.theme.soft,
-            };
-            let text = picked.map_or(text, row.show);
-            let r = RECT {
-                left: right - self.px(76),
-                top,
-                right,
-                bottom,
-            };
-            self.label(&text, r, 13, false, color, DT_RIGHT);
+    /// How high charts can be, in pixels, to fill this room together.
+    fn tile_height(&self, room: i32, count: usize, least: i32, most: i32) -> i32 {
+        let rows = count.div_ceil(2).max(1) as i32;
+        let height = (room - self.px(8) * (rows - 1)) / rows;
+        height.clamp(self.px(least), self.px(most))
+    }
 
-            // Whole pixels per second keep all bars the same width.
-            let left = self.px(PAD + 68);
-            let step = (right - self.px(84) - left) / SECONDS;
-            let gap = (step / 4).max(1);
-            let base = bottom - self.px(4);
-            let full = height - self.px(8);
-            let from_to = |r: std::ops::Range<i32>, top| RECT {
-                left: left + r.start * step,
-                top,
-                right: left + r.end * step - gap,
-                bottom: base,
-            };
-            let hitches = samples.iter().filter(|s| s.hitches.count > 0);
-            let hitches = hitches.map(|s| (s.t - s.dt, s.t));
-            for (from, to) in frozen_times(samples).into_iter().chain(hitches) {
-                let range = seconds(samples, from, to);
-                if !range.is_empty() {
-                    self.fill(from_to(range, base - full), self.theme.mark);
-                }
+    /// All charts, two next to each other. `note` is the line under a chart.
+    fn tiles(
+        &mut self,
+        rows: &[Row],
+        samples: &[Sample],
+        peak: bool,
+        height: i32,
+        note: impl Fn(&Row) -> Option<(String, String)>,
+    ) {
+        let (left, right, gap) = (self.at(EDGE), self.end(EDGE), self.px(8));
+        let half = (right - left - gap) / 2;
+        for (i, pair) in rows.chunks(2).enumerate() {
+            if i > 0 {
+                self.y += gap;
             }
-            if picked.is_some()
-                && let Some(c) = self.cursor
-            {
-                self.fill(from_to(c..c + 1, base - full), self.theme.hover);
+            let notes: Vec<_> = pair.iter().map(&note).collect();
+            for (i, (row, note)) in pair.iter().zip(notes).enumerate() {
+                let start = left + (half + gap) * i as i32;
+                let r = RECT {
+                    left: start,
+                    top: self.y,
+                    // One without a neighbor takes the whole width.
+                    right: if pair.len() == 1 { right } else { start + half },
+                    bottom: self.y + height,
+                };
+                self.tile(r, row, samples, peak, note);
             }
-            let line = RECT {
-                bottom: base + 1,
-                ..from_to(0..SECONDS, base)
-            };
-            self.fill(line, self.theme.line);
-            for s in samples {
-                // A stalled reading covers several seconds, so draw all of them.
-                for second in seconds(samples, s.t - s.dt, s.t) {
-                    let v = (row.value)(s).clamp(0.0, 100.0);
-                    let h = ((v / 100.0 * full as f64).round() as i32).max(1);
-                    let color = if v >= HOT {
-                        self.theme.hot
-                    } else if picked.is_some() && self.cursor == Some(second) {
-                        self.theme.text
-                    } else {
-                        self.theme.bar
-                    };
-                    self.fill(from_to(second..second + 1, base - h), color);
-                }
-            }
-            let area = &mut self.charts.area;
-            if self.charts.step == 0 {
-                (area.left, area.top) = (left, top);
-            }
-            (area.right, area.bottom) = (left + step * SECONDS, bottom);
-            self.charts.step = step;
+            self.y += height;
         }
-        self.y = bottom;
-        self.space(8);
+    }
+
+    /// One chart: icon, name, a large number, and the last minute. The number is
+    /// the last or highest reading, or the one under the mouse.
+    fn tile(
+        &mut self,
+        r: RECT,
+        row: &Row,
+        samples: &[Sample],
+        peak: bool,
+        note: Option<(String, String)>,
+    ) {
+        if !self.draw {
+            return;
+        }
+        self.round(r, 12, self.theme.card);
+        let color = self.theme.parts[row.part as usize];
+        let m = self.px(12);
+        let (left, right) = (r.left + m, r.right - m);
+        let head = RECT {
+            left,
+            top: r.top + self.px(8),
+            right,
+            bottom: r.top + self.px(34),
+        };
+        self.symbol(row.part.icon(), head, 16, color);
+        let name = RECT {
+            left: left + self.px(24),
+            ..head
+        };
+        let title = if peak {
+            format!("{} peak", row.name)
+        } else {
+            row.name.into()
+        };
+        self.label(&title, name, 13, false, self.theme.text, DT_LEFT);
+
+        let picked = self.cursor.and_then(|c| reading(samples, c));
+        let shown = match (picked, peak) {
+            (Some(s), _) => Some(s),
+            (None, true) => row.highest(samples),
+            (None, false) => samples.last(),
+        };
+        let text = match picked {
+            None if peak => row.peak(samples),
+            _ => shown.map_or(String::new(), row.show),
+        };
+        let hot = shown.is_some_and(|s| row.hot((row.value)(s)));
+        let ink = if hot { self.theme.hot } else { self.theme.text };
+        // Words such as "no answer" need more room than numbers.
+        let size = if text.starts_with(|c: char| c.is_ascii_digit()) {
+            19
+        } else {
+            14
+        };
+        self.label(&text, head, size, true, ink, DT_RIGHT);
+
+        let chart = RECT {
+            left,
+            top: head.bottom + self.px(4),
+            right,
+            bottom: r.bottom - self.px(if note.is_some() { 28 } else { 10 }),
+        };
+        self.chart(chart, row, samples, color);
+        if let Some((name, value)) = note {
+            let r = RECT {
+                left,
+                top: chart.bottom + self.px(5),
+                right,
+                bottom: chart.bottom + self.px(23),
+            };
+            let width = self.width(&value, 12, false);
+            self.label(&value, r, 12, false, self.theme.soft, DT_RIGHT);
+            let r = RECT {
+                right: right - width - self.px(8),
+                ..r
+            };
+            self.label(&name, r, 12, false, self.theme.soft, DT_LEFT);
+        }
+        self.charts.places.push(chart);
+        self.charts.span = self.span;
+    }
+
+    /// The last minute as a line with a soft fill below it.
+    fn chart(&mut self, r: RECT, row: &Row, samples: &[Sample], color: COLORREF) {
+        let width = r.right - r.left;
+        let span = self.span;
+        let x_of = |second: i32| r.left + second * width / span;
+        let hitches = samples.iter().filter(|s| s.hitches.count > 0);
+        let hitches = hitches.map(|s| (s.t - s.dt, s.t));
+        for (from, to) in frozen_times(samples).into_iter().chain(hitches) {
+            let range = seconds(span, samples, from, to);
+            if !range.is_empty() {
+                let left = x_of(range.start);
+                let mark = RECT {
+                    left,
+                    // Short ones have to stay visible among ten minutes.
+                    right: x_of(range.end).max(left + self.px(2)).min(r.right),
+                    ..r
+                };
+                self.fill(mark, self.theme.mark);
+            }
+        }
+        let base = RECT {
+            top: r.bottom - 1,
+            ..r
+        };
+        self.fill(base, self.theme.line);
+
+        // A stalled reading covers several seconds, so it fills all of them.
+        let mut values = vec![None; span as usize];
+        for s in samples {
+            for second in seconds(span, samples, s.t - s.dt, s.t) {
+                values[second as usize] = Some((row.value)(s).clamp(0.0, 100.0));
+            }
+        }
+        let Some(first) = values.iter().position(Option::is_some) else {
+            return;
+        };
+        let mut before = 0.0;
+        let values: Vec<f64> = values[first..]
+            .iter()
+            .map(|v| {
+                before = v.unwrap_or(before);
+                before
+            })
+            .collect();
+        let second_at = |x: f64| x / width as f64 * span as f64 - 0.5 - first as f64;
+        let value_at = |x: f64| {
+            if span <= width {
+                return between(&values, second_at(x));
+            }
+            // Several seconds share a pixel. Show the highest, so no peak is lost.
+            let end = values.len() - 1;
+            let from = (second_at(x - 0.5).max(0.0) as usize).min(end);
+            let to = (second_at(x + 0.5).max(0.0) as usize).clamp(from, end);
+            values[from..=to].iter().copied().fold(0.0, f64::max)
+        };
+        let thick = self.dpi as f64 / 96.0 * 0.8;
+        let room = (r.bottom - r.top) as f64 - thick * 2.0 - 1.0;
+        let y_of = |value: f64| r.bottom as f64 - 1.0 - thick - value / 100.0 * room;
+
+        let _ = unsafe { GdiFlush() }; // GDI must be done before touching the pixels
+        // On a very small screen, charts can reach below the window.
+        let rows = self.pixels.len() as i32 / self.stride;
+        for x in x_of(first as i32)..r.right.min(self.stride) {
+            let at = (x - r.left) as f64;
+            let value = value_at(at + 0.5);
+            let y = y_of(value);
+            let slope = y_of(value_at(at + 1.0)) - y_of(value_at(at));
+            let steep = slope.hypot(1.0);
+            let color = if row.hot(value) { self.theme.hot } else { color };
+            let color = rgb(color.0); // bitmaps keep red and blue the other way around
+            for line_y in r.top..r.bottom.min(rows) {
+                let pixel = &mut self.pixels[(line_y * self.stride + x) as usize];
+                let below = line_y as f64 + 0.5 - y;
+                let line = (thick + 0.5 - below.abs() / steep).clamp(0.0, 1.0);
+                let fill = (below + 0.5).clamp(0.0, 1.0) * 0.16;
+                *pixel = mix(COLORREF(*pixel), color, line.max(fill) as f32).0;
+            }
+        }
+
+        let picked = self.cursor.filter(|c| *c < span && reading(samples, *c).is_some());
+        if let Some(second) = picked.map(|age| span - 1 - age) {
+            let x = (second as f64 + 0.5) * width as f64 / span as f64;
+            let y = y_of(value_at(x)).round() as i32;
+            let x = r.left + x as i32;
+            let line = RECT {
+                left: x,
+                right: x + self.px(1).max(1),
+                ..r
+            };
+            self.fill(line, self.theme.soft);
+            let size = self.px(7);
+            self.dot(x - size / 2, y - size / 2, size, self.theme.text);
+        }
     }
 }
 

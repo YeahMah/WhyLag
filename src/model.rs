@@ -11,6 +11,20 @@ pub struct Usage {
     pub value: f64,
 }
 
+/// Everything one program used in one reading.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub name: Arc<str>,
+    /// 0-100, whole machine.
+    pub cpu: f64,
+    /// Bytes.
+    pub ram: f64,
+    /// 0-100 of the busiest part of the card.
+    pub gpu: f64,
+    /// Bytes per second.
+    pub io: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DiskUse {
     /// Drive letters on this disk, such as "C:".
@@ -80,10 +94,15 @@ pub struct Sample {
     /// Bytes of graphics card memory.
     pub top_vram: Vec<Usage>,
 
+    /// The programs that used the most of anything, in no special order.
+    pub programs: Vec<Program>,
+
     pub net: Option<NetUse>,
 
     /// The program in front.
     pub front: Option<Arc<str>>,
+    /// The program in front, if it is a game as far as we can tell.
+    pub game: Option<Arc<str>>,
     /// The program in front, if Windows says it is not responding.
     pub hung: Option<Arc<str>>,
     /// The program that last stopped responding, once: when its process is gone.

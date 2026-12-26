@@ -160,7 +160,7 @@ pub fn analyze(samples: &[Sample]) -> Report {
             closed: false,
             lasted: 0.0,
             frozen: None,
-            details: vec!["WhyLag just started and has not seen enough yet.".into()],
+            details: vec!["It just started and has not seen enough yet.".into()],
         };
     };
 
@@ -364,7 +364,7 @@ fn heat(s: &Sample) -> Option<Heat> {
     s.gpu?.heat
 }
 
-fn ram_full(s: &Sample) -> bool {
+pub fn ram_full(s: &Sample) -> bool {
     // Under 6% free, but never more than 1.5 GB, so big PCs are not "full" early.
     let limit = (s.mem_total as f64 * 0.06).min(1.5 * GB);
     s.mem_total > 0 && (s.mem_avail as f64) < limit
@@ -484,7 +484,7 @@ fn memory_finding(e: &[Sample], now: f64) -> Finding {
     }
 }
 
-fn browser(name: &str) -> bool {
+pub fn browser(name: &str) -> bool {
     [
         "chrome.exe",
         "msedge.exe",

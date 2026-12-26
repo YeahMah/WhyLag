@@ -2,13 +2,15 @@
 //! every process, so no other process is ever opened.
 
 use crate::{
-    analyze::STALL,
+    analyze::{STALL, browser, ram_full},
     disk::Disks,
+    games::{GameWatch, Session},
     gpu::Gpu,
-    model::{GpuUse, Sample, Usage},
+    log,
+    model::{GpuUse, Program, Sample, Usage},
     names,
     net::Net,
-    stutter::Stutter,
+    stutter::{Recent, Stutter},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -42,9 +44,13 @@ use windows::{
 };
 
 /// Seconds of history kept, in memory only.
-pub const HISTORY_SECS: f64 = 60.0;
+pub const HISTORY_SECS: f64 = 600.0;
+/// Seconds that a report looks at.
+pub const REPORT_SECS: f64 = 60.0;
 const INTERVAL: Duration = Duration::from_secs(1);
 const TOP: usize = 5;
+/// The list of programs is right for this many, whatever it is sorted by.
+pub const LISTED: usize = 8;
 /// A program in front that uses this much of the graphics card is a game.
 const GAME_GPU: f64 = 20.0;
 
@@ -204,6 +210,11 @@ impl Sampler {
         out
     }
 
+    /// Whether a program with this name runs.
+    fn running(&self, name: &str) -> bool {
+        self.totals.contains_key(name)
+    }
+
     fn query_processes(&mut self) -> bool {
         loop {
             let mut needed = 0;
@@ -313,6 +324,7 @@ impl Sampler {
         out.top_io = top(&self.totals, |t| t.io);
         out.top_gpu = top(&self.totals, |t| t.gpu);
         out.top_vram = top(&self.totals, |t| t.vram);
+        out.programs = programs(&self.totals);
         out.gpu = gpu.map(|g| GpuUse {
             busy: g.busy,
             vram_used: g.vram_used,
@@ -356,12 +368,17 @@ impl Sampler {
             GetWindowThreadProcessId(window, Some(&mut pid));
             // Our own window says nothing about what was in use before it.
             let ours = pid == std::process::id();
-            let game = !ours && !ghost && self.seen.get(&pid).is_some_and(|s| {
-                let draws = |u: &Usage| u.name == s.name && u.value >= GAME_GPU;
-                !names::part_of_windows(&s.name)
-                    && (out.top_gpu.iter().any(draws) || full_screen(window))
+            let program = self
+                .seen
+                .get(&pid)
+                .filter(|s| !ours && !ghost && may_be_game(&s.name));
+            let draws = program.is_some_and(|s| {
+                out.top_gpu.iter().any(|u| u.name == s.name && u.value >= GAME_GPU)
             });
+            let game = draws || program.is_some() && full_screen(window);
             self.stutter.game_in_front(game);
+            // Video players fill the screen too, so this asks for more.
+            out.game = program.filter(|_| draws).map(|s| s.name.clone());
             if !ours {
                 self.front = self.seen.get(&pid).map(|s| s.name.clone());
                 if ghost || IsHungAppWindow(window).as_bool() {
@@ -374,6 +391,11 @@ impl Sampler {
             out.front = self.front.clone();
         }
     }
+}
+
+/// Browsers fill the screen and use the graphics card for videos.
+fn may_be_game(name: &str) -> bool {
+    !names::part_of_windows(name) && !browser(name)
 }
 
 fn full_screen(window: HWND) -> bool {
@@ -392,16 +414,60 @@ fn full_screen(window: HWND) -> bool {
     }
 }
 
+/// The minute of readings that ends at a time.
+pub fn minute_until(samples: &[Sample], end: f64) -> &[Sample] {
+    let from = samples.partition_point(|s| s.t < end - REPORT_SECS);
+    let to = samples.partition_point(|s| s.t <= end);
+    &samples[from..to.max(from)]
+}
+
+pub fn last_minute(samples: &[Sample]) -> &[Sample] {
+    minute_until(samples, samples.last().map_or(0.0, |s| s.t))
+}
+
+/// Every program that is among the biggest users of anything.
+fn programs(totals: &HashMap<Arc<str>, Totals>) -> Vec<Program> {
+    let values: [fn(&Totals) -> f64; 4] = [|t| t.cpu, |t| t.ram, |t| t.gpu, |t| t.io];
+    let mut names: Vec<Arc<str>> = values
+        .into_iter()
+        .flat_map(|value| biggest(totals, LISTED, value))
+        .map(|u| u.name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| {
+            let t = totals[&name];
+            Program {
+                name,
+                cpu: t.cpu,
+                ram: t.ram,
+                gpu: t.gpu,
+                io: t.io,
+            }
+        })
+        .collect()
+}
+
 fn top(totals: &HashMap<Arc<str>, Totals>, value: impl Fn(&Totals) -> f64) -> Vec<Usage> {
-    let mut best: Vec<(&Arc<str>, f64)> = Vec::with_capacity(TOP + 1);
+    biggest(totals, TOP, value)
+}
+
+fn biggest(
+    totals: &HashMap<Arc<str>, Totals>,
+    count: usize,
+    value: impl Fn(&Totals) -> f64,
+) -> Vec<Usage> {
+    let mut best: Vec<(&Arc<str>, f64)> = Vec::with_capacity(count + 1);
     for (name, t) in totals {
         let v = value(t);
-        if v <= 0.0 || (best.len() == TOP && best[TOP - 1].1 >= v) {
+        if v <= 0.0 || (best.len() == count && best[count - 1].1 >= v) {
             continue;
         }
         let at = best.partition_point(|b| b.1 >= v);
         best.insert(at, (name, v));
-        best.truncate(TOP);
+        best.truncate(count);
     }
     best.into_iter()
         .map(|(name, value)| Usage {
@@ -470,26 +536,53 @@ impl FreezeWatch {
     }
 }
 
+/// Notices when something stays bad for a while, but not again and again.
+#[derive(Default)]
+struct Warning {
+    secs: f64,
+    quiet_until: f64,
+}
+
+impl Warning {
+    const AFTER: f64 = 10.0;
+    const QUIET: f64 = 1800.0;
+
+    fn due(&mut self, bad: bool, s: &Sample) -> bool {
+        self.secs = if bad { self.secs + s.dt } else { 0.0 };
+        let due = self.secs >= Self::AFTER && s.t >= self.quiet_until;
+        if due {
+            self.quiet_until = s.t + Self::QUIET;
+        }
+        due
+    }
+}
+
+/// What the sampler noticed.
+pub enum Event<'a> {
+    /// A freeze ended, or a game keeps stuttering. With the last minute.
+    Froze(&'a [Sample]),
+    /// Memory is almost full. With the program that uses the most, in bytes.
+    MemoryFull(Option<Usage>),
+    /// The graphics card slowed down at this many degrees.
+    TooHot(f64),
+    /// A game is over.
+    Played(Session),
+}
+
 /// Notices when a game keeps stuttering. A few hitches while it loads are normal.
 #[derive(Default)]
 struct StutterWatch {
-    /// When the hitches were. One second counts once.
-    times: VecDeque<f64>,
+    recent: Recent,
     quiet_until: f64,
 }
 
 impl StutterWatch {
-    const SECONDS: usize = 6;
-    const WITHIN: f64 = 30.0;
     /// One entry in the history is enough for a while.
     const QUIET: f64 = 300.0;
 
     fn keeps_stuttering(&mut self, s: &Sample) -> bool {
-        if s.hitches.count > 0 {
-            self.times.push_back(s.t);
-        }
-        self.times.retain(|t| s.t - t < Self::WITHIN);
-        let fire = self.times.len() >= Self::SECONDS && s.t >= self.quiet_until && s.hung.is_none();
+        self.recent.add(s.t, s.hitches.count);
+        let fire = self.recent.lasting() && s.t >= self.quiet_until && s.hung.is_none();
         if fire {
             self.quiet_until = s.t + Self::QUIET;
         }
@@ -497,16 +590,18 @@ impl StutterWatch {
     }
 }
 
-/// Starts the background thread that keeps the last minute of readings and
-/// calls `noticed` with them shortly after a freeze ends, or when a game
-/// keeps stuttering.
+/// Starts the background thread that keeps the last minutes of readings and
+/// calls `noticed` when something happened. Also returns the game being played,
+/// so it can be saved when WhyLag closes first.
 pub fn start(
     net: Net,
     stutter: Stutter,
-    noticed: impl Fn(&[Sample]) + Send + 'static,
-) -> History {
+    noticed: impl Fn(Event) + Send + 'static,
+) -> (History, Arc<Mutex<GameWatch>>) {
     let history = History::default();
     let shared = history.clone();
+    let playing = Arc::new(Mutex::new(GameWatch::default()));
+    let games = playing.clone();
     std::thread::Builder::new()
         .name("sampler".into())
         .spawn(move || {
@@ -515,9 +610,22 @@ pub fn start(
             let mut sampler = Sampler::new(net, stutter);
             let mut watch = FreezeWatch::default();
             let mut stutters = StutterWatch::default();
+            let (mut memory, mut heat) = (Warning::default(), Warning::default());
             loop {
                 std::thread::sleep(INTERVAL);
                 let sample = sampler.sample();
+                let running = |name: &str| sampler.running(name);
+                let over = games.lock().unwrap().step(&sample, running, log::now());
+                if let Some(session) = over {
+                    noticed(Event::Played(session));
+                }
+                if memory.due(ram_full(&sample), &sample) {
+                    noticed(Event::MemoryFull(sample.top_ram.first().cloned()));
+                }
+                let slowed = sample.gpu.and_then(|g| g.heat).is_some_and(|h| h.slowed);
+                if heat.due(slowed, &sample) {
+                    noticed(Event::TooHot(sample.degrees()));
+                }
                 let mut history = shared.lock().unwrap();
                 if WOKE_UP.swap(false, Ordering::Relaxed) {
                     history.clear();
@@ -533,19 +641,78 @@ pub fn start(
                 let over = watch.over(&sample) | stutters.keeps_stuttering(&sample);
                 history.push_back(sample);
                 if over {
-                    let samples: Vec<Sample> = history.iter().cloned().collect();
+                    let samples = last_minute(history.make_contiguous()).to_vec();
                     drop(history);
-                    noticed(&samples);
+                    noticed(Event::Froze(&samples));
                 }
             }
         })
         .expect("could not start the sampler thread");
-    history
+    (history, playing)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_once_when_something_stays_bad() {
+        let times = |bad: fn(u32) -> bool| -> Vec<u32> {
+            let mut warning = Warning::default();
+            (0..2000)
+                .filter(|&i| {
+                    let s = Sample {
+                        t: i as f64,
+                        dt: 1.0,
+                        ..Default::default()
+                    };
+                    warning.due(bad(i), &s)
+                })
+                .collect()
+        };
+        assert_eq!(times(|i| i % 10 != 0), []);
+        assert_eq!(times(|_| true), [9, 1809]);
+    }
+
+    #[test]
+    fn videos_in_a_browser_are_not_games() {
+        assert!(may_be_game("game.exe"));
+        assert!(!may_be_game("chrome.exe") && !may_be_game("MSEdge.exe"));
+        assert!(!may_be_game("Windows Explorer"));
+    }
+
+    #[test]
+    fn a_report_looks_at_one_minute() {
+        let samples: Vec<Sample> = (0..300)
+            .map(|i| Sample {
+                t: i as f64,
+                ..Default::default()
+            })
+            .collect();
+        let ends = |s: &[Sample]| (s[0].t, s[s.len() - 1].t);
+        assert_eq!(ends(last_minute(&samples)), (239.0, 299.0));
+        assert_eq!(ends(minute_until(&samples, 100.0)), (40.0, 100.0));
+        assert_eq!(ends(minute_until(&samples, 10.0)), (0.0, 10.0));
+        assert!(minute_until(&samples, -5.0).is_empty());
+        assert!(last_minute(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_program_list_has_the_biggest_users_of_each_thing() {
+        let mut totals = HashMap::new();
+        for i in 0..40 {
+            let t = Totals {
+                cpu: i as f64,
+                ram: 40.0 - i as f64,
+                ..Default::default()
+            };
+            totals.insert(format!("{i}.exe").into(), t);
+        }
+        let list = programs(&totals);
+        assert_eq!(list.len(), LISTED * 2);
+        assert!(list.iter().any(|p| &*p.name == "39.exe" && p.ram == 1.0));
+        assert!(list.iter().any(|p| &*p.name == "0.exe"));
+    }
 
     #[test]
     fn only_lasting_stutter_is_reported_and_not_too_often() {

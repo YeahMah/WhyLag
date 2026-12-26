@@ -1,30 +1,50 @@
-# WhyLag
+# WhyLag?
 
-Your PC, a game or an app froze? Press **Ctrl+Alt+W** and WhyLag tells you what
+Your PC, a game or an app froze? Press **Ctrl+Alt+W** and WhyLag? tells you what
 happened and which program most likely caused it.
 
-- Watches CPU, memory, graphics card (with its temperature on NVIDIA cards) and disk, and keeps the last minute in memory.
+- Watches CPU, memory, graphics card (with its temperature on NVIDIA cards) and disk, and keeps the last ten minutes in memory.
+- Maximize the window to go back in time: see what each program used at any second of the last
+  ten minutes, and get a report about that moment.
 - Suggests one thing to try, and remembers which programs keep causing trouble.
 - Keeps the full report of past freezes. Open one from History, or copy it to send to someone.
 - Can notice freezes by itself. A dot on the icon and a small notice tell you once you left the game.
+- Sums up each game you played: how long, how hot, and how many freezes and stutters.
+- Warns when memory is almost full or an NVIDIA graphics card got too hot. You can turn it off.
 - Notices short stutters in games. It sends the game in front an empty message a few times a
   second and times the answer, which changes nothing in the game. You can turn it off.
+  It does not see every stutter, see [Limits](#limits).
 - Names a program only when it clearly stands out. Otherwise it says "Not sure".
-- Only watches. It never closes or changes anything.
+- Only watches. It never closes or changes other programs.
 - No driver, no administrator rights, and it never opens other programs or games.
-- Your data stays on your PC, in `%LOCALAPPDATA%\WhyLag`: past freezes, their reports and settings.
-- An internet check pings your router and 1.1.1.1 every
-  two seconds to tell a frozen game from a lost connection. Nothing else is sent, and you can
-  turn it off in Settings.
+- Your data stays on your PC, in `%LOCALAPPDATA%\WhyLag`: past freezes, their
+  reports, games and settings.
+- An optional internet check, off until you turn it on in Settings, pings your router and
+  1.1.1.1 every two seconds to tell a frozen game from a lost connection. Nothing else is sent.
 
-It cannot see how hot the processor is, because Windows allows that only with administrator
-rights. Freezes caused by it show up as "Not sure".
+## Limits
+
+- **Stutters:** it times how fast the game's window answers, not the frames on the screen. Some
+  games answer from a separate part of the program, and then the picture can stutter without
+  WhyLag? noticing. So "no stutter" means that none was noticed, not that there was none.
+  Games in a browser are not checked.
+- **Games:** the game you are playing is saved when it ends, when you exit WhyLag? or when Windows
+  shuts down. It is lost if the PC crashes or WhyLag? is ended in Task Manager.
+- **Processor heat:** it cannot see how hot the processor is, because Windows allows that only with
+  administrator rights. Freezes caused by it show up as "Not sure".
 
 ## Use
 
-Run the newest `dist/WhyLag-<version>.exe` (Windows 11, 64-bit). It stays next to the clock.
-Run it again to see the live readings, past freezes and settings, where you can
+Open the newest `dist/WhyLag-<version>.exe` (Windows 11, 64-bit) and click **Install**. From then
+on, press the Windows key and type WhyLag. It stays next to the clock. Open it again to see the live readings, past freezes and settings, where you can
 also make it start with Windows or exit it.
+
+It installs only for you, in `%LOCALAPPDATA%\Programs\WhyLag`, without administrator rights. To
+update, open a newer file and click **Update**. To remove it, use Installed apps in Windows
+Settings. "Not now" runs it without installing.
+
+The file is not signed, so Windows may warn before it opens on another PC. Choose **More info**,
+then **Run anyway**.
 
 ## Build
 
@@ -42,6 +62,8 @@ Raise the version in `Cargo.toml` for every update. Each build keeps its own num
 | `src/sampler.rs`, `disk.rs`, `gpu.rs`, `heat.rs`, `stutter.rs`, `net.rs` | Take the readings |
 | `src/names.rs` | Turns process names into names people know |
 | `src/analyze.rs` | Decides what caused the freeze, with tests |
-| `src/log.rs`, `saved.rs`, `settings.rs` | Past freezes, their reports, choices, starting with Windows |
+| `src/log.rs`, `saved.rs`, `games.rs`, `settings.rs` | Past freezes, their reports, games, choices, starting with Windows |
+| `src/install.rs` | Installing, updating and removing |
+| `src/example.rs` | The made-up report for new users |
 | `src/main.rs`, `src/view.rs` | Shortcut, tray icon and window |
 | `examples/` | `probe` prints readings, `stress` creates harmless test load |

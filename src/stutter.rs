@@ -4,9 +4,10 @@
 //! The message does nothing, and the game is never opened or changed.
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -18,8 +19,6 @@ use windows::Win32::{
     },
 };
 
-/// Shorter ones are hard to tell from a low frame rate.
-const HITCH: Duration = Duration::from_millis(100);
 /// Longer than this is a freeze, which is noticed another way.
 const FREEZE: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(40);
@@ -33,10 +32,38 @@ pub struct Hitches {
     pub longest_ms: f64,
 }
 
+/// The hitches of the last half minute. A few while a game loads are normal.
+#[derive(Default)]
+pub struct Recent(VecDeque<f64>);
+
+impl Recent {
+    const SECONDS: usize = 6;
+    const WITHIN: f64 = 30.0;
+
+    /// Takes one reading. One with several hitches counts once.
+    pub fn add(&mut self, t: f64, hitches: u32) {
+        if hitches > 0 {
+            self.0.push_back(t);
+        }
+        self.0.retain(|old| t - old < Self::WITHIN);
+    }
+
+    /// Enough of them to be felt as stutter.
+    pub fn lasting(&self) -> bool {
+        self.0.len() >= Self::SECONDS
+    }
+
+    pub fn calm(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     /// The user wants this.
     on: AtomicBool,
+    /// Shorter hitches than this many milliseconds do not count.
+    least: AtomicU32,
     /// The program in front is a game, as far as we can tell.
     game: AtomicBool,
     found: Mutex<Hitches>,
@@ -46,9 +73,9 @@ struct Shared {
 pub struct Stutter(Arc<Shared>);
 
 impl Stutter {
-    pub fn start(on: bool) -> Self {
+    pub fn start(on: bool, least_ms: u32) -> Self {
         let stutter = Self::default();
-        stutter.set(on);
+        stutter.set(on, least_ms);
         let shared = stutter.0.clone();
         let _ = std::thread::Builder::new()
             .name("stutter".into())
@@ -65,8 +92,9 @@ impl Stutter {
                     }
                     std::thread::sleep(PAUSE);
                     let window = unsafe { GetForegroundWindow() };
+                    let least = Duration::from_millis(shared.least.load(Ordering::Relaxed) as u64);
                     if let Some(took) = answer_time(window)
-                        && (HITCH..FREEZE).contains(&took)
+                        && (least..FREEZE).contains(&took)
                         && wanted()
                     {
                         let mut found = shared.found.lock().unwrap();
@@ -78,7 +106,8 @@ impl Stutter {
         stutter
     }
 
-    pub fn set(&self, on: bool) {
+    pub fn set(&self, on: bool, least_ms: u32) {
+        self.0.least.store(least_ms, Ordering::Relaxed);
         self.0.on.store(on, Ordering::Relaxed);
     }
 

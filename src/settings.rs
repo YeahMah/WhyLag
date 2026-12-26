@@ -1,6 +1,6 @@
 //! The few choices the user has, and starting with Windows.
 
-use crate::log::folder;
+use crate::{install, log::folder};
 use std::fs;
 use windows::{
     Win32::System::Registry::*,
@@ -21,6 +21,26 @@ pub struct Settings {
     pub notify: bool,
     /// Look for short hitches in games.
     pub stutter: bool,
+    /// The small window stays above other windows.
+    pub top: bool,
+    /// 0 follows Windows, 1 is light, 2 is dark.
+    pub theme: u32,
+    /// Shorter hitches do not count.
+    pub stutter_ms: u32,
+    /// Notices make a sound.
+    pub sound: bool,
+    /// Tell the user when memory is almost full.
+    pub warn_memory: bool,
+    /// Tell the user when the graphics card got too hot.
+    pub warn_heat: bool,
+    /// Remember how long games were played.
+    pub games: bool,
+    /// Show a notice with the sum after a game.
+    pub sum_up: bool,
+    /// Delete older freezes and games. 0 keeps them.
+    pub keep_days: u32,
+    /// The welcome page was shown.
+    pub welcomed: bool,
     /// CTRL, ALT and SHIFT added together.
     pub mods: u32,
     /// Windows key code.
@@ -34,6 +54,16 @@ impl Default for Settings {
             auto: true,
             notify: true,
             stutter: true,
+            top: true,
+            theme: 0,
+            stutter_ms: 100,
+            sound: false,
+            warn_memory: true,
+            warn_heat: true,
+            games: true,
+            sum_up: false,
+            keep_days: 0,
+            welcomed: false,
             mods: CTRL | ALT,
             key: b'W' as u32,
         }
@@ -57,15 +87,25 @@ impl Settings {
     }
 
     fn text(&self) -> String {
-        format!(
-            "internet={}\nauto={}\nnotify={}\nstutter={}\nshortcut_mods={}\nshortcut_key={}\n",
-            self.net as u32,
-            self.auto as u32,
-            self.notify as u32,
-            self.stutter as u32,
-            self.mods,
-            self.key
-        )
+        let values = [
+            ("internet", self.net as u32),
+            ("auto", self.auto as u32),
+            ("notify", self.notify as u32),
+            ("stutter", self.stutter as u32),
+            ("on_top", self.top as u32),
+            ("theme", self.theme),
+            ("stutter_ms", self.stutter_ms),
+            ("sound", self.sound as u32),
+            ("warn_memory", self.warn_memory as u32),
+            ("warn_heat", self.warn_heat as u32),
+            ("games", self.games as u32),
+            ("sum_up", self.sum_up as u32),
+            ("keep_days", self.keep_days),
+            ("welcomed", self.welcomed as u32),
+            ("shortcut_mods", self.mods),
+            ("shortcut_key", self.key),
+        ];
+        values.map(|(name, value)| format!("{name}={value}\n")).concat()
     }
 
     fn parse(text: &str) -> Self {
@@ -79,6 +119,16 @@ impl Settings {
                 "auto" => s.auto = value != 0,
                 "notify" => s.notify = value != 0,
                 "stutter" => s.stutter = value != 0,
+                "on_top" => s.top = value != 0,
+                "theme" => s.theme = value,
+                "stutter_ms" => s.stutter_ms = value.clamp(100, 1000),
+                "sound" => s.sound = value != 0,
+                "warn_memory" => s.warn_memory = value != 0,
+                "warn_heat" => s.warn_heat = value != 0,
+                "games" => s.games = value != 0,
+                "sum_up" => s.sum_up = value != 0,
+                "keep_days" => s.keep_days = value,
+                "welcomed" => s.welcomed = value != 0,
                 "shortcut_mods" => s.mods = value,
                 "shortcut_key" => s.key = value,
                 _ => {}
@@ -117,11 +167,11 @@ const APPROVED: PCWSTR =
 const NAME: PCWSTR = w!("WhyLag");
 pub const QUIET: &str = "--quiet";
 
+/// The installed program, or this file when nothing is installed.
 fn command() -> Option<String> {
-    Some(format!(
-        "\"{}\" {QUIET}",
-        std::env::current_exe().ok()?.display()
-    ))
+    let installed = install::program().filter(|p| p.exists());
+    let program = installed.or_else(|| std::env::current_exe().ok())?;
+    Some(format!("\"{}\" {QUIET}", program.display()))
 }
 
 pub fn starts_with_windows() -> bool {
@@ -184,6 +234,16 @@ mod tests {
             auto: false,
             notify: false,
             stutter: false,
+            top: false,
+            theme: 2,
+            stutter_ms: 250,
+            sound: true,
+            warn_memory: false,
+            warn_heat: false,
+            games: false,
+            sum_up: true,
+            keep_days: 30,
+            welcomed: true,
             mods: CTRL | SHIFT,
             key: 0x79,
         };

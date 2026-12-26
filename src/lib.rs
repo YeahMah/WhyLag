@@ -1,7 +1,10 @@
 pub mod analyze;
 pub mod disk;
+pub mod example;
+pub mod games;
 pub mod gpu;
 pub mod heat;
+pub mod install;
 pub mod log;
 pub mod model;
 pub mod names;
