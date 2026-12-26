@@ -1,6 +1,7 @@
 pub mod analyze;
 pub mod disk;
 pub mod gpu;
+pub mod heat;
 pub mod log;
 pub mod model;
 pub mod names;
@@ -8,3 +9,4 @@ pub mod net;
 pub mod sampler;
 pub mod saved;
 pub mod settings;
+pub mod stutter;

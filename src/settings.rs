@@ -19,6 +19,8 @@ pub struct Settings {
     pub auto: bool,
     /// Show a small notice after a freeze.
     pub notify: bool,
+    /// Look for short hitches in games.
+    pub stutter: bool,
     /// CTRL, ALT and SHIFT added together.
     pub mods: u32,
     /// Windows key code.
@@ -31,6 +33,7 @@ impl Default for Settings {
             net: false,
             auto: true,
             notify: true,
+            stutter: true,
             mods: CTRL | ALT,
             key: b'W' as u32,
         }
@@ -55,8 +58,13 @@ impl Settings {
 
     fn text(&self) -> String {
         format!(
-            "internet={}\nauto={}\nnotify={}\nshortcut_mods={}\nshortcut_key={}\n",
-            self.net as u32, self.auto as u32, self.notify as u32, self.mods, self.key
+            "internet={}\nauto={}\nnotify={}\nstutter={}\nshortcut_mods={}\nshortcut_key={}\n",
+            self.net as u32,
+            self.auto as u32,
+            self.notify as u32,
+            self.stutter as u32,
+            self.mods,
+            self.key
         )
     }
 
@@ -70,6 +78,7 @@ impl Settings {
                 "internet" => s.net = value != 0,
                 "auto" => s.auto = value != 0,
                 "notify" => s.notify = value != 0,
+                "stutter" => s.stutter = value != 0,
                 "shortcut_mods" => s.mods = value,
                 "shortcut_key" => s.key = value,
                 _ => {}
@@ -174,6 +183,7 @@ mod tests {
             net: true,
             auto: false,
             notify: false,
+            stutter: false,
             mods: CTRL | SHIFT,
             key: 0x79,
         };

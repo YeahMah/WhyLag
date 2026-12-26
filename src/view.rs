@@ -39,6 +39,7 @@ pub enum Action {
     ToggleNet,
     ToggleAuto,
     ToggleNotify,
+    ToggleStutter,
     ChangeShortcut,
     ClearHistory,
     /// Opens the saved report of the freeze at this time.
@@ -157,7 +158,7 @@ impl View {
         self.time = time;
         self.copied = false;
         self.repeats = match &report.verdict {
-            Verdict::Culprit(name, _) | Verdict::Froze(name) => {
+            Verdict::Culprit(name, _) | Verdict::Froze(name) | Verdict::Stuttered(name) => {
                 let count = log::count(entries, name, log::now());
                 (count > 1).then(|| format!("{count} times in the last 7 days."))
             }
@@ -216,6 +217,16 @@ impl View {
         ];
         if has(|s| s.gpu.is_some()) {
             rows.push(Row::percent("Graphics", Sample::gpu_percent));
+        }
+        if has(|s| s.degrees() > 0.0) {
+            rows.push(Row {
+                name: "GPU heat",
+                value: Sample::degrees,
+                show: |s| match s.degrees() {
+                    0.0 => "-".into(),
+                    degrees => format!("{degrees:.0} °C"),
+                },
+            });
         }
         rows.push(Row::percent("Disk", Sample::disk_percent));
         let live = matches!(self.page, Page::Live);
@@ -427,9 +438,14 @@ impl View {
         }
         p.space(2);
         let mut text = format!("The minute before {}.", moment(self.time));
-        if !frozen_times(samples).is_empty() {
-            text += " Colored: frozen.";
-        }
+        let froze = !frozen_times(samples).is_empty();
+        let stuttered = samples.iter().any(|s| s.hitches.count > 0);
+        text += match (froze, stuttered) {
+            (true, true) => " Colored: frozen or stuttering.",
+            (true, false) => " Colored: frozen.",
+            (false, true) => " Colored: stuttering.",
+            (false, false) => "",
+        };
         p.under_charts(&text, samples, self.time);
         p.space(14);
         let text = if self.copied { "Copied" } else { "Copy report" };
@@ -505,8 +521,14 @@ impl View {
             Action::ToggleAuto,
         );
         toggle(
+            "Notice short stutters",
+            "Sends the game in front an empty message and times the answer. Changes nothing in it.",
+            self.settings.stutter,
+            Action::ToggleStutter,
+        );
+        toggle(
             "Tell me after a freeze",
-            "Shows a small notice once you are out of the game. Needs the setting above.",
+            "Shows a small notice once you are out of the game. Needs \"Notice freezes\".",
             self.settings.notify,
             Action::ToggleNotify,
         );
@@ -1083,7 +1105,9 @@ impl Pen {
                 right: left + r.end * step - gap,
                 bottom: base,
             };
-            for (from, to) in frozen_times(samples) {
+            let hitches = samples.iter().filter(|s| s.hitches.count > 0);
+            let hitches = hitches.map(|s| (s.t - s.dt, s.t));
+            for (from, to) in frozen_times(samples).into_iter().chain(hitches) {
                 let range = seconds(samples, from, to);
                 if !range.is_empty() {
                     self.fill(from_to(range, base - full), self.theme.mark);

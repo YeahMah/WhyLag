@@ -1,4 +1,5 @@
 //! Harmless, short load for testing: stress cpu|disk|hang|hang-plain|hang-back [seconds]
+//! stutter draws nothing, but fills the screen and hitches for 250 ms every 2 seconds.
 //! hang-back answers again for 8 seconds after the freeze.
 use std::{
     fs,
@@ -86,6 +87,27 @@ fn main() {
                     DispatchMessageW(&m);
                 }
                 std::thread::sleep(Duration::from_millis(10));
+            }
+        },
+        "stutter" => unsafe {
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let style = WS_POPUP | WS_VISIBLE;
+            let (class, title) = (w!("STATIC"), w!("Stutter test"));
+            let window =
+                CreateWindowExW(Default::default(), class, title, style, 0, 0, w, h, None, None, None, None)
+                    .unwrap();
+            let _ = SetForegroundWindow(window);
+            let mut m = MSG::default();
+            let mut next = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(Duration::from_millis(16)); // one frame
+                if Instant::now() > next {
+                    std::thread::sleep(Duration::from_millis(250));
+                    next = Instant::now() + Duration::from_secs(2);
+                }
             }
         },
         _ => eprintln!("stress cpu|disk|hang|hang-plain|hang-back [seconds]"),

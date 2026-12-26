@@ -1,5 +1,6 @@
 //! Plain data shared by the sampler, the analysis and the window.
 
+use crate::{heat::Heat, stutter::Hitches};
 use std::sync::Arc;
 
 /// How much of one resource a program used. All processes with the same
@@ -30,6 +31,8 @@ pub struct GpuUse {
     pub vram_used: f64,
     /// 0 when the card has no large memory of its own.
     pub vram_total: f64,
+    /// Only known for NVIDIA cards.
+    pub heat: Option<Heat>,
 }
 
 /// Only present when the internet check is on and has worked before.
@@ -85,6 +88,8 @@ pub struct Sample {
     pub hung: Option<Arc<str>>,
     /// The program that last stopped responding, once: when its process is gone.
     pub closed: Option<Arc<str>>,
+    /// Short hitches of the game in front.
+    pub hitches: Hitches,
 }
 
 impl Sample {
@@ -97,6 +102,11 @@ impl Sample {
 
     pub fn gpu_percent(&self) -> f64 {
         self.gpu.map_or(0.0, |g| g.busy)
+    }
+
+    /// Degrees Celsius of the graphics card, 0 when not known.
+    pub fn degrees(&self) -> f64 {
+        self.gpu.and_then(|g| g.heat).map_or(0.0, |h| h.degrees)
     }
 
     pub fn disk_percent(&self) -> f64 {

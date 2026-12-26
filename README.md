@@ -3,10 +3,12 @@
 Your PC, a game or an app froze? Press **Ctrl+Alt+W** and WhyLag tells you what
 happened and which program most likely caused it.
 
-- Watches CPU, memory, graphics card and disk, and keeps the last minute in memory.
+- Watches CPU, memory, graphics card (with its temperature on NVIDIA cards) and disk, and keeps the last minute in memory.
 - Suggests one thing to try, and remembers which programs keep causing trouble.
 - Keeps the full report of past freezes. Open one from History, or copy it to send to someone.
 - Can notice freezes by itself. A dot on the icon and a small notice tell you once you left the game.
+- Notices short stutters in games. It sends the game in front an empty message a few times a
+  second and times the answer, which changes nothing in the game. You can turn it off.
 - Names a program only when it clearly stands out. Otherwise it says "Not sure".
 - Only watches. It never closes or changes anything.
 - No driver, no administrator rights, and it never opens other programs or games.
@@ -15,7 +17,8 @@ happened and which program most likely caused it.
   two seconds to tell a frozen game from a lost connection. Nothing else is sent, and you can
   turn it off in Settings.
 
-It does not look at temperature, so freezes caused by heat show up as "Not sure".
+It cannot see how hot the processor is, because Windows allows that only with administrator
+rights. Freezes caused by it show up as "Not sure".
 
 ## Use
 
@@ -36,7 +39,7 @@ Raise the version in `Cargo.toml` for every update. Each build keeps its own num
 
 | File | What it does |
 |---|---|
-| `src/sampler.rs`, `disk.rs`, `gpu.rs`, `net.rs` | Take the readings |
+| `src/sampler.rs`, `disk.rs`, `gpu.rs`, `heat.rs`, `stutter.rs`, `net.rs` | Take the readings |
 | `src/names.rs` | Turns process names into names people know |
 | `src/analyze.rs` | Decides what caused the freeze, with tests |
 | `src/log.rs`, `saved.rs`, `settings.rs` | Past freezes, their reports, choices, starting with Windows |

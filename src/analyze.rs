@@ -2,6 +2,7 @@
 //! when it clearly stands out; otherwise the answer is "Not sure".
 
 use crate::{
+    heat::Heat,
     model::{Sample, Usage},
     names::part_of_windows,
 };
@@ -35,6 +36,8 @@ pub enum Verdict {
     Culprit(String, Confidence),
     /// This program froze, but nothing explains why.
     Froze(String),
+    /// This game kept having short hitches, but nothing explains why.
+    Stuttered(String),
     NotSure,
 }
 
@@ -46,17 +49,21 @@ pub enum Cause {
     Graphics,
     Disk,
     Network,
+    Heat,
+    Stutter,
     Unknown,
 }
 
 impl Cause {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Memory,
         Self::Cpu,
         Self::GraphicsMemory,
         Self::Graphics,
         Self::Disk,
         Self::Network,
+        Self::Heat,
+        Self::Stutter,
         Self::Unknown,
     ];
 
@@ -68,6 +75,8 @@ impl Cause {
             Self::Graphics => "Graphics card",
             Self::Disk => "Disk",
             Self::Network => "Internet",
+            Self::Heat => "Heat",
+            Self::Stutter => "Stutter, cause unknown",
             Self::Unknown => "Cause unknown",
         }
     }
@@ -100,6 +109,7 @@ impl Report {
             Verdict::Culprit(name, c) => (Some("Likely culprit"), name, Some(c.text())),
             Verdict::Froze(name) if self.closed => (Some("Froze, then closed"), name, None),
             Verdict::Froze(name) => (Some("Froze"), name, Some("Not sure why")),
+            Verdict::Stuttered(name) => (Some("Stuttered"), name, Some("Not sure why")),
             Verdict::NotSure => (None, "Not sure", None),
         }
     }
@@ -127,6 +137,9 @@ const DISK_BUSY: f64 = 90.0;
 const DISK_SLOW_MS: f64 = 25.0;
 const GPU_FULL: f64 = 95.0;
 const VRAM_FULL: f64 = 0.95;
+const HEAT_EPISODE: f64 = 3.0;
+/// Fewer hitches than this in a minute are normal.
+const HITCHES: u32 = 3;
 const NET_EPISODE: f64 = 4.0;
 const NET_SLOW_MS: f64 = 250.0;
 
@@ -163,6 +176,8 @@ pub fn analyze(samples: &[Sample]) -> Report {
         .flatten()
         .map(|e| (start(e) - HUNG_LOOKBACK, e[e.len() - 1].t))
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+    let hitches = hitches(samples);
+    let around = around.or(hitches.as_ref().map(|h| (h.from - MIN_EPISODE, h.to)));
     let relevant =
         |e: &&[Sample]| around.is_none_or(|(from, to)| e[e.len() - 1].t >= from && start(e) <= to);
 
@@ -172,12 +187,14 @@ pub fn analyze(samples: &[Sample]) -> Report {
     let gpu = episode(samples, MIN_EPISODE, |s| s.gpu_percent() >= GPU_FULL);
     let disk = episode(samples, MIN_EPISODE, disk_slow);
     let net = episode(samples, NET_EPISODE, net_bad);
+    let heat = episode(samples, HEAT_EPISODE, |s| heat(s).is_some_and(|h| h.slowed));
 
     // Memory first: running out of it also makes the CPU and disk busy.
     let mut findings: Vec<Finding> = [
         memory.filter(relevant).map(|e| memory_finding(e, last.t)),
         cpu.filter(relevant).map(|e| cpu_finding(e, last.t)),
         vram.filter(relevant).map(|e| vram_finding(e, last.t)),
+        heat.filter(relevant).map(|e| heat_finding(e, last.t)),
         gpu.filter(relevant).map(|e| gpu_finding(e, last.t)),
         disk.filter(relevant).map(|e| disk_finding(e, last.t)),
         net.filter(relevant).map(|e| net_finding(e, last.t)),
@@ -213,6 +230,13 @@ pub fn analyze(samples: &[Sample]) -> Report {
         ));
     }
 
+    if let Some(h) = &hitches {
+        details.push(format!(
+            "{} stuttered {} times in the last minute, for up to {:.0} ms.",
+            h.name, h.count, h.longest_ms
+        ));
+    }
+
     let culprit = findings.first().and_then(|f| f.who.clone());
     details.extend(findings.iter().map(|f| f.text.clone()));
     if findings.is_empty() {
@@ -234,7 +258,11 @@ pub fn analyze(samples: &[Sample]) -> Report {
         }
     }
 
-    let cause = findings.first().map_or(Cause::Unknown, |f| f.cause);
+    let unexplained = match (&frozen, stall, &hitches) {
+        (None, None, Some(_)) => Cause::Stutter,
+        _ => Cause::Unknown,
+    };
+    let cause = findings.first().map_or(unexplained, |f| f.cause);
     let mut tip = findings.first().and_then(|f| f.tip.clone());
     if let (None, Some(name)) = (&tip, &frozen) {
         // Another program in front says nothing about the one that froze.
@@ -246,6 +274,13 @@ pub fn analyze(samples: &[Sample]) -> Report {
         } else {
             format!("Give {name} a minute. If it stays frozen, close it in Task Manager.")
         });
+    }
+    if let (None, Some(h)) = (&tip, &hitches) {
+        tip = Some(format!(
+            "A little of this while a game loads is normal. If it goes on, try a frame rate \
+             limit or lower graphics settings in {}.",
+            h.name
+        ));
     }
     // Waiting for a program that is gone, or closing it, makes no sense.
     if let (true, Some(name)) = (closed, &frozen)
@@ -263,10 +298,11 @@ pub fn analyze(samples: &[Sample]) -> Report {
         (None, None) => 0.0,
     };
     let frozen_name = frozen.as_ref().map(|name| name.to_string());
-    let verdict = match (culprit, frozen) {
-        (Some((name, confidence)), _) => Verdict::Culprit(name, confidence),
-        (None, Some(name)) => Verdict::Froze(name.to_string()),
-        (None, None) => Verdict::NotSure,
+    let verdict = match (culprit, frozen, hitches) {
+        (Some((name, confidence)), _, _) => Verdict::Culprit(name, confidence),
+        (None, Some(name), _) => Verdict::Froze(name.to_string()),
+        (None, None, Some(h)) if stall.is_none() => Verdict::Stuttered(h.name),
+        _ => Verdict::NotSure,
     };
     Report {
         verdict,
@@ -295,6 +331,37 @@ pub fn frozen_times(samples: &[Sample]) -> Vec<(f64, f64)> {
         was_hung = hung;
     }
     times
+}
+
+struct HitchSum {
+    name: String,
+    count: u32,
+    longest_ms: f64,
+    from: f64,
+    to: f64,
+}
+
+/// The hitches of the game that had them last, if there were enough.
+fn hitches(samples: &[Sample]) -> Option<HitchSum> {
+    let mut own = samples.iter().filter(|s| s.hitches.count > 0);
+    let last = own.next_back()?;
+    let mut sum = HitchSum {
+        name: last.front.as_deref()?.into(),
+        count: last.hitches.count,
+        longest_ms: last.hitches.longest_ms,
+        from: last.t,
+        to: last.t,
+    };
+    for s in own.rev().filter(|s| s.front == last.front) {
+        sum.count += s.hitches.count;
+        sum.longest_ms = sum.longest_ms.max(s.hitches.longest_ms);
+        sum.from = s.t;
+    }
+    (sum.count >= HITCHES).then_some(sum)
+}
+
+fn heat(s: &Sample) -> Option<Heat> {
+    s.gpu?.heat
 }
 
 fn ram_full(s: &Sample) -> bool {
@@ -491,6 +558,23 @@ fn gpu_finding(e: &[Sample], now: f64) -> Finding {
         cause: Cause::Graphics,
         tip: Some(tip),
         who,
+        text,
+    }
+}
+
+fn heat_finding(e: &[Sample], now: f64) -> Finding {
+    let peak = e.iter().map(Sample::degrees).fold(0.0, f64::max);
+    let text = format!(
+        "The graphics card was too hot and slowed itself down for {}{}, at up to {peak:.0} °C.",
+        secs(e),
+        ago(e, now)
+    );
+    let tip = "Clean the dust out of the PC and give its fans room. A frame rate limit helps too.";
+    let who = ("Graphics card heat".into(), aged(Confidence::Medium, e, now));
+    Finding {
+        cause: Cause::Heat,
+        tip: Some(tip.into()),
+        who: Some(who),
         text,
     }
 }
@@ -875,6 +959,58 @@ mod tests {
         }
     }
 
+    fn hitchy(s: &mut Sample, name: &str, count: u32) {
+        s.front = Some(name.into());
+        s.hitches.count = count;
+        s.hitches.longest_ms = 180.0;
+    }
+
+    #[test]
+    fn stutter_is_named_but_not_explained() {
+        let r = analyze(&minute(|i, s| hitchy(s, "game.exe", (i % 10 == 0) as u32)));
+        assert_eq!(r.verdict, Verdict::Stuttered("game.exe".into()));
+        assert_eq!((r.cause, r.lasted), (Cause::Stutter, 0.0));
+        assert!(r.details[0].contains("stuttered 6 times in the last minute, for up to 180 ms"));
+        // Two hitches are normal.
+        let r = analyze(&minute(|i, s| hitchy(s, "game.exe", (i % 30 == 0) as u32)));
+        assert_eq!(r.verdict, Verdict::NotSure);
+    }
+
+    #[test]
+    fn stutter_blames_the_program_that_caused_it() {
+        let run = |from: usize| {
+            analyze(&minute(|i, s| {
+                hitchy(s, "game.exe", (40..50).contains(&i) as u32);
+                if (from..from + 8).contains(&i) {
+                    s.cpu = 99.0;
+                    s.top_cpu = uses(&[("hog.exe", 90.0)]);
+                }
+            }))
+        };
+        assert_eq!(run(41).verdict, culprit("hog.exe", Confidence::High));
+        assert_eq!(run(5).verdict, Verdict::Stuttered("game.exe".into()));
+    }
+
+    #[test]
+    fn a_hot_graphics_card_is_blamed_only_when_it_slows_down() {
+        let run = |slowed: bool| {
+            analyze(&minute(|i, s| {
+                s.gpu = Some(GpuUse {
+                    busy: 80.0,
+                    heat: Some(Heat {
+                        degrees: 84.0,
+                        slowed: slowed && i > 45,
+                    }),
+                    ..Default::default()
+                });
+            }))
+        };
+        let r = run(true);
+        assert_eq!(r.verdict, culprit("Graphics card heat", Confidence::Medium));
+        assert!(r.cause == Cause::Heat && r.details[0].contains("84 °C"));
+        assert_eq!(run(false).verdict, Verdict::NotSure);
+    }
+
     #[test]
     fn does_not_say_wait_when_it_works_again() {
         let tip = |front: &'static str| {
@@ -965,6 +1101,7 @@ mod tests {
             busy: 99.0,
             vram_used: 4.0 * GB,
             vram_total: 12.0 * GB,
+            heat: None,
         });
         s.top_gpu = uses(&[("render.exe", 90.0), ("dwm", 5.0)]);
     }
@@ -1001,6 +1138,7 @@ mod tests {
                         busy: 60.0,
                         vram_used,
                         vram_total,
+                        heat: None,
                     });
                     s.top_vram = uses(&[("game.exe", 9.0 * GB), ("chrome.exe", 1.0 * GB)]);
                 }

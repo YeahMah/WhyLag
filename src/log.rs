@@ -28,7 +28,9 @@ pub struct Entry {
 impl Entry {
     pub fn new(report: &Report, auto: bool) -> Self {
         let name = match &report.verdict {
-            Verdict::Culprit(name, _) | Verdict::Froze(name) => name.clone(),
+            Verdict::Culprit(name, _) | Verdict::Froze(name) | Verdict::Stuttered(name) => {
+                name.clone()
+            }
             Verdict::NotSure => String::new(),
         };
         Self {

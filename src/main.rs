@@ -19,6 +19,7 @@ use whylag::{
     net::Net,
     sampler, saved,
     settings::{self, Settings},
+    stutter::Stutter,
 };
 use windows::{
     Win32::{
@@ -81,6 +82,7 @@ struct App {
     history: sampler::History,
     view: View,
     net: Net,
+    stutter: Stutter,
     auto: Arc<AtomicBool>,
     /// A freeze was noticed that the user has not looked at yet.
     unseen: bool,
@@ -144,10 +146,11 @@ fn main() -> windows::core::Result<()> {
         let choices = Settings::load();
         let shortcut_ok = register(window, &choices);
         let net = Net::start(choices.net);
+        let stutter = Stutter::start(choices.stutter);
         let auto = Arc::new(AtomicBool::new(choices.auto));
         let notice = auto.clone();
         let target = window.0 as isize;
-        let history = sampler::start(net.clone(), move |samples| {
+        let history = sampler::start(net.clone(), stutter.clone(), move |samples| {
             if notice.load(Ordering::Relaxed) {
                 let report = analyze(samples);
                 if let Some(time) = log::add(Entry::new(&report, true), &report, samples) {
@@ -162,6 +165,7 @@ fn main() -> windows::core::Result<()> {
             history,
             view: View::new(choices, shortcut_ok),
             net,
+            stutter,
             auto,
             unseen: false,
             waiting: None,
@@ -390,16 +394,18 @@ fn act(window: HWND, action: Action) {
             settings::start_with_windows(!settings::starts_with_windows());
             with_app(|app| app.view.startup = settings::starts_with_windows());
         }
-        Action::ToggleNet | Action::ToggleAuto | Action::ToggleNotify => {
+        Action::ToggleNet | Action::ToggleAuto | Action::ToggleNotify | Action::ToggleStutter => {
             with_app(|app| {
                 let choices = &mut app.view.settings;
                 match action {
                     Action::ToggleNet => choices.net = !choices.net,
+                    Action::ToggleStutter => choices.stutter = !choices.stutter,
                     Action::ToggleNotify => choices.notify = !choices.notify,
                     _ => choices.auto = !choices.auto,
                 }
                 choices.save();
                 app.net.set(choices.net);
+                app.stutter.set(choices.stutter);
                 app.auto.store(choices.auto, Ordering::Relaxed);
             });
         }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Notices short stutters in games, not only long freezes. It can be turned off.
+- Shows the temperature of NVIDIA graphics cards, and says when heat slowed the card down.
+
 ## 0.4.0
 
 - Every freeze keeps its full report. Click it in History to open it.

@@ -1,6 +1,7 @@
 //! Reads the graphics card numbers Windows keeps for Task Manager. Runs on its
 //! own thread, so a graphics driver that hangs cannot stop the other readings.
 
+use crate::heat::{Cards, Heat};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -9,6 +10,7 @@ use std::{
 use windows::{
     Win32::System::{
         Performance::*,
+        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         Registry::{
             HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_QWORD, RegCloseKey, RegEnumKeyExW,
             RegGetValueW, RegOpenKeyExW,
@@ -26,6 +28,7 @@ pub struct Reading {
     /// 0 when the card shares normal memory and has little of its own.
     pub vram_total: f64,
     pub vram_by_pid: HashMap<u32, f64>,
+    pub heat: Option<Heat>,
 }
 
 #[derive(Clone, Default)]
@@ -45,9 +48,17 @@ impl Gpu {
                 let Some(mut query) = Query::open() else {
                     return;
                 };
+                let cards = Cards::open();
+                let laptop = has_battery();
                 loop {
                     std::thread::sleep(INTERVAL);
-                    let reading = query.read().map(|r| (Instant::now(), Arc::new(r)));
+                    let reading = query.read().map(|mut r| {
+                        // Asking could wake up the sleeping card of a laptop.
+                        if !laptop || r.busy >= 20.0 {
+                            r.heat = cards.as_ref().and_then(Cards::read);
+                        }
+                        (Instant::now(), Arc::new(r))
+                    });
                     *shared.0.lock().unwrap() = reading;
                 }
             });
@@ -61,6 +72,12 @@ impl Gpu {
             .filter(|(at, _)| at.elapsed() < FRESH)
             .map(|(_, r)| r.clone())
     }
+}
+
+fn has_battery() -> bool {
+    const NONE: u8 = 128;
+    let mut power = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut power) }.is_ok() && power.BatteryFlag & NONE == 0
 }
 
 struct Query {

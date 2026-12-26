@@ -8,6 +8,7 @@ use crate::{
     model::{GpuUse, Sample, Usage},
     names,
     net::Net,
+    stutter::Stutter,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -22,7 +23,8 @@ use std::{
 use windows::{
     Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS},
     Win32::{
-        Foundation::{FILETIME, HWND, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING},
+        Foundation::{FILETIME, HWND, RECT, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING},
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -32,7 +34,8 @@ use windows::{
             WindowsProgramming::QueryUnbiasedInterruptTime,
         },
         UI::WindowsAndMessaging::{
-            GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow,
+            GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+            IsHungAppWindow,
         },
     },
     core::{s, w},
@@ -42,6 +45,8 @@ use windows::{
 pub const HISTORY_SECS: f64 = 60.0;
 const INTERVAL: Duration = Duration::from_secs(1);
 const TOP: usize = 5;
+/// A program in front that uses this much of the graphics card is a game.
+const GAME_GPU: f64 = 20.0;
 
 pub type History = Arc<Mutex<VecDeque<Sample>>>;
 
@@ -117,11 +122,12 @@ pub struct Sampler {
     last_hung: Option<(u32, i64, Arc<str>)>,
     gpu: Gpu,
     net: Net,
+    stutter: Stutter,
     ghost: Option<unsafe extern "system" fn(HWND) -> HWND>,
 }
 
 impl Sampler {
-    pub fn new(net: Net) -> Self {
+    pub fn new(net: Net, stutter: Stutter) -> Self {
         // When a program hangs, Windows puts a stand-in "ghost" window over
         // it. This finds the real window; without it we just skip the ghost.
         let ghost = unsafe {
@@ -143,6 +149,7 @@ impl Sampler {
             last_hung: None,
             gpu: Gpu::start(),
             net,
+            stutter,
             ghost,
         };
         sampler.sample(); // the first reading is only a starting point
@@ -192,6 +199,7 @@ impl Sampler {
         }
         out.disk = self.disks.sample();
         out.net = self.net.latest();
+        out.hitches = self.stutter.take();
         self.look_at_front(&mut out);
         out
     }
@@ -309,6 +317,7 @@ impl Sampler {
             busy: g.busy,
             vram_used: g.vram_used,
             vram_total: g.vram_total,
+            heat: g.heat,
         });
     }
 
@@ -330,6 +339,7 @@ impl Sampler {
         unsafe {
             let mut window = GetForegroundWindow();
             if window.is_invalid() {
+                self.stutter.game_in_front(false);
                 return;
             }
             let mut class = [0u16; 16];
@@ -345,7 +355,14 @@ impl Sampler {
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
             // Our own window says nothing about what was in use before it.
-            if pid != std::process::id() {
+            let ours = pid == std::process::id();
+            let game = !ours && !ghost && self.seen.get(&pid).is_some_and(|s| {
+                let draws = |u: &Usage| u.name == s.name && u.value >= GAME_GPU;
+                !names::part_of_windows(&s.name)
+                    && (out.top_gpu.iter().any(draws) || full_screen(window))
+            });
+            self.stutter.game_in_front(game);
+            if !ours {
                 self.front = self.seen.get(&pid).map(|s| s.name.clone());
                 if ghost || IsHungAppWindow(window).as_bool() {
                     out.hung = self.front.clone();
@@ -356,6 +373,22 @@ impl Sampler {
             }
             out.front = self.front.clone();
         }
+    }
+}
+
+fn full_screen(window: HWND) -> bool {
+    let (mut at, mut info) = (
+        RECT::default(),
+        MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        },
+    );
+    unsafe {
+        GetWindowRect(window, &mut at).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info)
+                .as_bool()
+            && at == info.rcMonitor
     }
 }
 
@@ -437,9 +470,41 @@ impl FreezeWatch {
     }
 }
 
+/// Notices when a game keeps stuttering. A few hitches while it loads are normal.
+#[derive(Default)]
+struct StutterWatch {
+    /// When the hitches were. One second counts once.
+    times: VecDeque<f64>,
+    quiet_until: f64,
+}
+
+impl StutterWatch {
+    const SECONDS: usize = 6;
+    const WITHIN: f64 = 30.0;
+    /// One entry in the history is enough for a while.
+    const QUIET: f64 = 300.0;
+
+    fn keeps_stuttering(&mut self, s: &Sample) -> bool {
+        if s.hitches.count > 0 {
+            self.times.push_back(s.t);
+        }
+        self.times.retain(|t| s.t - t < Self::WITHIN);
+        let fire = self.times.len() >= Self::SECONDS && s.t >= self.quiet_until && s.hung.is_none();
+        if fire {
+            self.quiet_until = s.t + Self::QUIET;
+        }
+        fire
+    }
+}
+
 /// Starts the background thread that keeps the last minute of readings and
-/// calls `freeze_over` with them shortly after a freeze ends.
-pub fn start(net: Net, freeze_over: impl Fn(&[Sample]) + Send + 'static) -> History {
+/// calls `noticed` with them shortly after a freeze ends, or when a game
+/// keeps stuttering.
+pub fn start(
+    net: Net,
+    stutter: Stutter,
+    noticed: impl Fn(&[Sample]) + Send + 'static,
+) -> History {
     let history = History::default();
     let shared = history.clone();
     std::thread::Builder::new()
@@ -447,8 +512,9 @@ pub fn start(net: Net, freeze_over: impl Fn(&[Sample]) + Send + 'static) -> Hist
         .spawn(move || {
             // The work is tiny, but it has to run while other programs hog the CPU.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-            let mut sampler = Sampler::new(net);
+            let mut sampler = Sampler::new(net, stutter);
             let mut watch = FreezeWatch::default();
+            let mut stutters = StutterWatch::default();
             loop {
                 std::thread::sleep(INTERVAL);
                 let sample = sampler.sample();
@@ -464,12 +530,12 @@ pub fn start(net: Net, freeze_over: impl Fn(&[Sample]) + Send + 'static) -> Hist
                 {
                     history.pop_front();
                 }
-                let over = watch.over(&sample);
+                let over = watch.over(&sample) | stutters.keeps_stuttering(&sample);
                 history.push_back(sample);
                 if over {
                     let samples: Vec<Sample> = history.iter().cloned().collect();
                     drop(history);
-                    freeze_over(&samples);
+                    noticed(&samples);
                 }
             }
         })
@@ -480,6 +546,26 @@ pub fn start(net: Net, freeze_over: impl Fn(&[Sample]) + Send + 'static) -> Hist
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_lasting_stutter_is_reported_and_not_too_often() {
+        let times = |hitch: fn(u32) -> bool| -> Vec<u32> {
+            let mut watch = StutterWatch::default();
+            (0..400)
+                .filter(|&i| {
+                    let mut s = Sample {
+                        t: i as f64,
+                        ..Default::default()
+                    };
+                    s.hitches.count = hitch(i) as u32 * 3;
+                    watch.keeps_stuttering(&s)
+                })
+                .collect()
+        };
+        assert_eq!(times(|i| i < 5), []); // loading
+        assert_eq!(times(|i| i % 10 == 0), []); // now and then
+        assert_eq!(times(|i| i % 3 == 0), [15, 315]);
+    }
 
     #[test]
     fn a_freeze_is_reported_once_after_it_ends() {

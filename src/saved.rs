@@ -4,7 +4,9 @@
 use crate::{
     analyze::{Cause, Confidence, Report, Verdict},
     log::folder,
+    heat::Heat,
     model::{DiskUse, GpuUse, NetUse, Sample},
+    stutter::Hitches,
 };
 use std::{fmt::Write, fs, path::PathBuf};
 
@@ -59,6 +61,7 @@ fn to_text(report: &Report, samples: &[Sample]) -> String {
     let (kind, name) = match &report.verdict {
         Verdict::Culprit(name, c) => (c.text(), name.as_str()),
         Verdict::Froze(name) => ("Froze", name.as_str()),
+        Verdict::Stuttered(name) => ("Stuttered", name.as_str()),
         Verdict::NotSure => ("Not sure", ""),
     };
     let _ = writeln!(out, "verdict\t{kind}\t{}", clean(name));
@@ -79,7 +82,7 @@ fn to_text(report: &Report, samples: &[Sample]) -> String {
     for s in samples {
         let _ = writeln!(
             out,
-            "sample\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}",
+            "sample\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.t,
             s.dt,
             s.cpu,
@@ -88,6 +91,8 @@ fn to_text(report: &Report, samples: &[Sample]) -> String {
             part(s.disk.as_ref().map(|d| d.busy)),
             s.net.map_or("-".into(), |n| n.ms.map_or("none".into(), |ms| format!("{ms:.1}"))),
             s.hung.is_some() as u8,
+            part(s.gpu.and_then(|g| g.heat).map(|h| h.degrees)),
+            s.hitches.count,
         );
     }
     out
@@ -114,6 +119,7 @@ fn from_text(text: &str) -> Option<(Report, Vec<Sample>)> {
                 let (kind, name) = rest.split_once('\t')?;
                 report.verdict = match kind {
                     "Froze" => Verdict::Froze(name.into()),
+                    "Stuttered" => Verdict::Stuttered(name.into()),
                     "Not sure" => Verdict::NotSure,
                     _ => Verdict::Culprit(name.into(), Confidence::from_text(kind)?),
                 };
@@ -147,6 +153,10 @@ fn sample(line: &str) -> Option<Sample> {
         mem_avail: (TOTAL as f64 * (1.0 - get(3)? / 100.0)) as u64,
         gpu: get(4).map(|busy| GpuUse {
             busy,
+            heat: get(8).map(|degrees| Heat {
+                degrees,
+                slowed: false,
+            }),
             ..Default::default()
         }),
         disk: get(5).map(|busy| DiskUse {
@@ -157,6 +167,11 @@ fn sample(line: &str) -> Option<Sample> {
             ms: get(6),
             router_ok: None,
         }),
+        // Reports from 0.4.0 end before the temperature.
+        hitches: Hitches {
+            count: get(9).unwrap_or(0.0) as u32,
+            longest_ms: 0.0,
+        },
         hung: (*parts.get(7)? == "1").then(|| "".into()),
         ..Default::default()
     })
@@ -185,6 +200,10 @@ mod tests {
             mem_avail: 620,
             gpu: Some(GpuUse {
                 busy: 87.0,
+                heat: Some(Heat {
+                    degrees: 71.0,
+                    slowed: true,
+                }),
                 ..Default::default()
             }),
             net: Some(NetUse {
@@ -192,6 +211,10 @@ mod tests {
                 router_ok: None,
             }),
             hung: Some("other.exe".into()),
+            hitches: Hitches {
+                count: 3,
+                longest_ms: 120.0,
+            },
             ..Default::default()
         };
         let empty = Sample {
@@ -206,9 +229,19 @@ mod tests {
         assert_eq!((r.tip, r.frozen), (report.tip, report.frozen));
         assert_eq!((s[0].t, s[0].cpu, s[0].gpu_percent()), (12.5, 61.5, 87.0));
         assert!((s[0].mem_percent() - 38.0).abs() < 0.1);
+        assert_eq!((s[0].degrees(), s[0].hitches.count), (71.0, 3));
         assert!(s[0].hung.is_some() && s[0].disk.is_none());
         assert!(s[0].net.unwrap().ms.is_none());
         assert!(s[1].hung.is_none() && s[1].gpu.is_none() && s[1].net.is_none());
+    }
+
+    #[test]
+    fn reads_reports_from_0_4_0() {
+        let (_, s) = from_text(&format!(
+            "{FIRST_LINE}\nsample\t5.00\t1.00\t7.0\t25.0\t3.0\t1.0\t-\t0"
+        ))
+        .unwrap();
+        assert_eq!((s[0].cpu, s[0].degrees(), s[0].hitches.count), (7.0, 0.0, 0));
     }
 
     #[test]
