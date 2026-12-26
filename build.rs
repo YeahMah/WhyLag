@@ -1,4 +1,5 @@
-//! Draws the icon and hands it to the linker as a resource file, so the
+//! Draws the icon, adds the name and version that Windows shows in the
+//! properties of the file, and hands both to the linker as resources, so the
 //! project needs no image files and no extra tools.
 
 use std::{env, fs, path::Path};
@@ -26,9 +27,61 @@ fn main() {
         resource(&mut res, 14, icon, &group); // RT_GROUP_ICON
     }
 
+    resource(&mut res, 16, 1, &about()); // RT_VERSION
+
     let path = Path::new(&env::var("OUT_DIR").unwrap()).join("icon.res");
     fs::write(&path, res).unwrap();
     println!("cargo:rustc-link-arg-bins={}", path.display());
+}
+
+/// The name and version, as Windows wants them.
+fn about() -> Vec<u8> {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut parts = version.split('.').map(|p| p.parse::<u16>().unwrap());
+    let [major, minor, patch] = std::array::from_fn(|_| parts.next().unwrap_or(0));
+    let (high, low) = ((major as u32) << 16 | minor as u32, (patch as u32) << 16);
+    // Signature, layout, file and product version, no flags, Windows, program.
+    let fixed = [0xFEEF_04BD, 0x1_0000, high, low, high, low, 0x3F, 0, 0x4_0004, 1, 0, 0, 0u32];
+    let fixed: Vec<u8> = fixed.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let short = version.strip_suffix(".0").unwrap_or(version);
+    let texts = [
+        ("ProductName", "WhyLag?"),
+        ("FileDescription", "WhyLag?"),
+        ("ProductVersion", short),
+        ("FileVersion", short),
+        ("InternalName", "WhyLag"),
+        ("OriginalFilename", "WhyLag.exe"),
+    ];
+    let texts = texts.map(|(name, text)| {
+        let text = utf16(text);
+        node(name, true, text.len() / 2, text, &[])
+    });
+    // English, in Unicode.
+    let table = node("040904B0", true, 0, Vec::new(), &texts);
+    let strings = node("StringFileInfo", true, 0, Vec::new(), &[table]);
+    let language = node("Translation", false, 4, vec![0x09, 0x04, 0xB0, 0x04], &[]);
+    let languages = node("VarFileInfo", true, 0, Vec::new(), &[language]);
+    node("VS_VERSION_INFO", false, fixed.len(), fixed, &[strings, languages])
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect()
+}
+
+/// One part of the version information, with the parts inside it.
+fn node(name: &str, text: bool, length: usize, value: Vec<u8>, inside: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![0, 0];
+    out.extend((length as u16).to_le_bytes());
+    out.extend((text as u16).to_le_bytes());
+    out.extend(utf16(name));
+    for part in std::iter::once(&value).chain(inside) {
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend(part);
+    }
+    let size = out.len() as u16;
+    out[..2].copy_from_slice(&size.to_le_bytes());
+    out
 }
 
 fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {

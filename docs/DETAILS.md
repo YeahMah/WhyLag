@@ -54,8 +54,8 @@ Everything WhyLag? does, its limits, and how to build it. The short version is i
 ## Install, update, remove
 
 It installs only for you, in `%LOCALAPPDATA%\Programs\WhyLag`, without administrator rights. To
-update, open a newer file and click **Update**. To remove it, use Installed apps in Windows
-Settings. "Not now" runs it without installing.
+update, use **Check for updates** in Settings, or open a newer file and click **Update**. To remove
+it, use Installed apps in Windows Settings. "Not now" runs it without installing.
 
 ## Build
 
@@ -67,6 +67,9 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 
 The version comes from `Cargo.toml`, and `CHANGELOG.md` says what changed. The program ends up in
 `dist`, which is not part of the repository. Downloads are under Releases.
+
+"Check for updates" reads the newest release there. Its tag has to be the version, like `v1.7`, and
+the program from `dist` has to be attached to it.
 
 | File | What it does |
 |---|---|
@@ -81,6 +84,7 @@ The version comes from `Cargo.toml`, and `CHANGELOG.md` says what changed. The p
 | `src/export.rs` | One file with everything needed to improve the answers |
 | `src/lang.rs` | The Arabic texts. Files and exports stay in English |
 | `src/install.rs` | Installing, updating and removing |
+| `src/update.rs` | Looks for a newer version on GitHub and downloads it, after a click |
 | `src/example.rs` | The made-up report for new users |
 | `src/main.rs`, `src/view.rs` | Shortcut, tray icon and window |
 | `examples/` | `probe` prints readings, `stress` creates harmless test load |

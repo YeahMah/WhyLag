@@ -1,6 +1,7 @@
 # Tests, builds and copies the finished program to dist\WhyLag-<version>.exe.
 # 1.0.0 is written as 1.0.
 # The version comes from Cargo.toml. A build with the same version replaces the file.
+# dist keeps the last three versions.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
@@ -22,4 +23,9 @@ cargo build --release --bins --locked
 if ($LASTEXITCODE) { exit 1 }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item -Force (Join-Path $env:CARGO_TARGET_DIR "release\whylag.exe") $program
+Get-ChildItem dist -Filter "WhyLag-*.exe" |
+    Where-Object { $_.Name -match '^WhyLag-\d+(\.\d+)+\.exe$' } |
+    Sort-Object { [version]$_.BaseName.Substring(7) } -Descending |
+    Select-Object -Skip 3 |
+    Remove-Item
 Write-Host "Ready: $program"

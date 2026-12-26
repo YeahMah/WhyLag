@@ -23,3 +23,4 @@ pub mod settings;
 pub mod slow;
 pub mod speed;
 pub mod stutter;
+pub mod update;

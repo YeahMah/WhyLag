@@ -20,6 +20,7 @@ use whylag::{
     saved,
     settings::Settings,
     slow::{self, Finding},
+    update::Release,
 };
 use windows::{
     Win32::{
@@ -116,6 +117,8 @@ pub enum Action {
     Exit,
     Welcome,
     Install,
+    /// Looks for a newer version, or gets the one that was found.
+    Update,
     /// Only runs this time.
     NotNow,
     /// Shows a made-up report.
@@ -292,6 +295,16 @@ const WIDE: i32 = 860;
 const PAD: i32 = 28;
 /// Where cards begin, and the space inside them.
 const EDGE: i32 = 18;
+/// Whether there is a newer version.
+pub enum Update {
+    Unknown,
+    Looking,
+    Latest,
+    Ready(Release),
+    Loading,
+    Failed(&'static str),
+}
+
 const INSIDE: i32 = 16;
 /// How long a switch takes to slide.
 const SLIDE: Duration = Duration::from_millis(160);
@@ -460,6 +473,7 @@ pub struct View {
     sliding: Option<(Action, Instant)>,
     /// The installed version that would be replaced.
     pub replaces: Option<String>,
+    pub update: Update,
     #[cfg(test)]
     texts: Vec<String>,
 }
@@ -506,6 +520,7 @@ impl View {
             example: false,
             sliding: None,
             replaces: None,
+            update: Update::Unknown,
             #[cfg(test)]
             texts: Vec::new(),
         }
@@ -2216,7 +2231,7 @@ impl View {
             p.y = r.top - p.px(2);
             let state = self.state(action);
             match action {
-                Action::Help => p.main_button(r.left, button, action, state),
+                _ if action == Action::Help || button == "Update" => p.main_button(r.left, button, action, state),
                 _ => p.button_at(r.left, button, action, state),
             };
             p.y = y;
@@ -2309,11 +2324,28 @@ impl View {
                 p.keys(r, &keys, self.capturing, action, self.state(action));
             });
         });
+        p.space(12);
+        p.card(|p| self.updates(p));
         p.space(16);
         self.button_row(p, &[("How it works", Action::Welcome), ("Exit", Action::Exit)]);
-        p.space(12);
-        let version = format!("WhyLag? {}", version());
-        p.text(&version, 12, false, p.theme.soft);
+    }
+
+    fn updates(&self, p: &mut Pen) {
+        let (about, button) = match &self.update {
+            Update::Unknown => ("Looks on GitHub, only when you click.", "Check for updates"),
+            Update::Looking => ("Looking for a newer version...", ""),
+            Update::Latest => ("You have the latest version.", "Check again"),
+            Update::Ready(new) => {
+                let about = format!("Version {} is here. WhyLag? closes and opens again.", new.version);
+                return self.command(p, icon::UPDATE, &running(), &about, "Update", Action::Update);
+            }
+            Update::Loading => ("Downloading the new version...", ""),
+            Update::Failed(why) => (*why, "Try again"),
+        };
+        if button.is_empty() {
+            return p.option(icon::UPDATE, &running(), about, 0, |_, _| {});
+        }
+        self.command(p, icon::UPDATE, &running(), about, button, Action::Update);
     }
 
     fn watching(&self, p: &mut Pen) {
@@ -2415,6 +2447,11 @@ impl View {
         p.space(12);
         p.text("Everything stays on this PC.", 12, false, p.theme.soft);
     }
+}
+
+/// The program and its version.
+fn running() -> String {
+    format!("WhyLag? {}", version())
 }
 
 fn first_sort(settings: &Settings) -> Part {
@@ -3707,6 +3744,7 @@ mod tests {
         health::{Item, Starter, Switch},
         heat::Heat,
         model::NetUse,
+        update,
     };
 
     /// Ten minutes with something of everything.
@@ -3862,6 +3900,18 @@ mod tests {
                     v.group = group;
                     draw(&mut v, dpi, &name(&format!("settings{group}")));
                 }
+                let states = [
+                    Update::Looking,
+                    Update::Latest,
+                    Update::Ready(Release { version: "2.0".into(), ..Default::default() }),
+                    Update::Loading,
+                ];
+                let failed = update::FAILURES.map(Update::Failed);
+                v.group = 0;
+                for (i, state) in states.into_iter().chain(failed).enumerate() {
+                    v.update = state;
+                    draw(&mut v, dpi, &name(&format!("update{i}")));
+                }
                 v.samples = last_minute(&all).to_vec();
                 v.report = Some(analyze(&v.samples));
                 v.repeats = Some("3 times in the last 7 days.".into());
@@ -3946,7 +3996,7 @@ mod tests {
                 let known = same.contains(&text.as_str()) || unit || version || words == 0;
                 // Sentences must have no English left, except names.
                 let shown = tr(text);
-                let inside = ["WhyLag", "NVIDIA", "GB", "SSD", "ms", "USB", "exe", "Esc", "0x116"];
+                let inside = ["WhyLag", "GitHub", "NVIDIA", "GB", "SSD", "ms", "USB", "exe", "Esc", "0x116"];
                 let names = inside.iter().chain(&same).chain(&["C"]);
                 let rest = names.fold(shown, |t, name| t.replace(name, ""));
                 !known && rest.contains(|c: char| c.is_ascii_alphabetic())

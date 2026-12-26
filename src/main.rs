@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use view::{Action, Help, Load, Page, View, load};
+use view::{Action, Help, Load, Page, Update, View, load};
 use whylag::{
     analyze::{Verdict, analyze_with, sudden_shutdown},
     apps,
@@ -30,6 +30,7 @@ use whylag::{
     saved,
     settings::{self, Settings},
     stutter::Stutter,
+    update::{self, Found},
 };
 use windows::{
     Win32::{
@@ -72,6 +73,8 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("WhyLagWindow");
+/// Held by the one WhyLag that runs.
+const SINGLE: PCWSTR = w!("WhyLag.SingleInstance");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0);
 const HOTKEY: i32 = 1;
 const WM_TRAY: u32 = WM_APP + 1;
@@ -85,6 +88,8 @@ const WM_ALERT: u32 = WM_APP + 4;
 const WM_PROGRAM: u32 = WM_APP + 5;
 /// The checkup is done.
 const WM_CHECKED: u32 = WM_APP + 6;
+/// Looking for a newer version or downloading it is done.
+const WM_UPDATE: u32 = WM_APP + 7;
 const MENU_SHOW: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_LIVE: usize = 3;
@@ -138,6 +143,8 @@ struct App {
     alerts: Arc<Mutex<Vec<Alert>>>,
     /// The result of the checkup, from the thread that made it.
     checked: Arc<Mutex<Option<Checkup>>>,
+    /// What came out of looking for a newer version, from its thread.
+    found: Arc<Mutex<Option<Found>>>,
     asked: Option<Asked>,
     /// Readings from before this say nothing about why it is slow now,
     /// because the user closed something.
@@ -208,10 +215,44 @@ fn uninstall(quiet: bool) {
     message(None, &text, style);
 }
 
+/// Replaces the version that downloaded this one, then opens it.
+fn replace() {
+    lang::choose(Settings::load().language);
+    let done = if close_running() && ended() {
+        install::install().map_err(|e| e.to_string())
+    } else {
+        Err("WhyLag? is still running. Exit it first.".into())
+    };
+    if let Err(e) = done {
+        message(None, &format!("WhyLag? could not be updated.\n\n{e}"), MB_ICONERROR);
+    }
+    open_installed();
+}
+
+/// Waits until no other WhyLag runs. Its window is gone a moment before it ends.
+fn ended() -> bool {
+    for _ in 0..100 {
+        unsafe {
+            let Ok(single) = CreateMutexW(None, false, SINGLE) else { return false };
+            let other = GetLastError() == ERROR_ALREADY_EXISTS;
+            let _ = CloseHandle(single);
+            if !other {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 fn main() -> windows::core::Result<()> {
     let quiet = std::env::args().any(|a| a == settings::QUIET);
     if std::env::args().any(|a| a == install::UNINSTALL) {
         uninstall(quiet);
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == install::UPDATE) {
+        replace();
         return Ok(());
     }
     // Windows starts it quietly, and then there is nobody to ask.
@@ -228,7 +269,7 @@ fn main() -> windows::core::Result<()> {
         Opened::Installed | Opened::New => {}
     }
     unsafe {
-        let single = CreateMutexW(None, false, w!("WhyLag.SingleInstance"))?;
+        let single = CreateMutexW(None, false, SINGLE)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let (false, Ok(window)) = (quiet, FindWindowW(CLASS, None)) {
                 let mut pid = 0;
@@ -238,6 +279,7 @@ fn main() -> windows::core::Result<()> {
             }
             return Ok(());
         }
+        install::clean_up();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let instance = GetModuleHandleW(None)?.into();
@@ -341,6 +383,7 @@ fn main() -> windows::core::Result<()> {
             shared,
             alerts,
             checked: Default::default(),
+            found: Default::default(),
             asked: None,
             helped: 0.0,
             unseen: false,
@@ -474,7 +517,13 @@ fn open(window: HWND, page: Page) {
                     app.view.help = None;
                 }
             }
-            Page::Settings => app.view.startup = settings::starts_with_windows(),
+            Page::Settings => {
+                app.view.startup = settings::starts_with_windows();
+                // An old answer may not be true any more.
+                if matches!(app.view.update, Update::Latest | Update::Failed(_)) {
+                    app.view.update = Update::Unknown;
+                }
+            }
             Page::Report | Page::Welcome | Page::Install => {}
         }
     });
@@ -601,6 +650,56 @@ fn check_up(window: HWND) {
         *result.lock().unwrap() = Some(checkup);
         let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_CHECKED, WPARAM(0), LPARAM(0)) };
     });
+}
+
+/// Looks for a newer version, or downloads the one that was found.
+fn update(window: HWND) {
+    let Some((found, release)) = with_app(|app| {
+        let release = match &app.view.update {
+            Update::Looking | Update::Loading => return None,
+            Update::Ready(release) => Some(release.clone()),
+            Update::Unknown | Update::Latest | Update::Failed(_) => None,
+        };
+        app.view.update = if release.is_some() { Update::Loading } else { Update::Looking };
+        Some((app.found.clone(), release))
+    })
+    .flatten() else {
+        return;
+    };
+    let target = window.0 as isize;
+    std::thread::spawn(move || {
+        let result = release.map_or_else(update::look, |r| update::download(&r));
+        *found.lock().unwrap() = Some(result);
+        let _ = unsafe { PostMessageW(Some(HWND(target as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+    });
+    present(window);
+}
+
+/// Shows what was found, or lets the downloaded version take over.
+fn updated(window: HWND) {
+    let Some(found) = with_app(|app| app.found.lock().unwrap().take()).flatten() else { return };
+    let state = match found {
+        Found::Latest => Update::Latest,
+        Found::Newer(release) => Update::Ready(release),
+        Found::Failed(why) => Update::Failed(why),
+        Found::Downloaded(file) => {
+            let mut new = std::process::Command::new(file);
+            // Someone who did not install it is asked by the new version first.
+            if install::this_copy() == Opened::Installed {
+                new.arg(install::UPDATE);
+            }
+            if new.spawn().is_ok() {
+                let _ = unsafe { DestroyWindow(window) };
+                return;
+            }
+            Update::Failed("Windows did not open the new version, so nothing was changed.")
+        }
+    };
+    with_app(|app| app.view.update = state);
+    if unsafe { IsWindowVisible(window) }.as_bool() {
+        fit(window);
+        redraw(window);
+    }
 }
 
 /// Keeps what the user said about the open report.
@@ -881,6 +980,7 @@ fn act(window: HWND, action: Action) {
             }
         }
         Action::Settings => return open(window, Page::Settings),
+        Action::Update => return update(window),
         Action::Games => {
             open(window, Page::History);
             with_app(|app| app.view.set_list(2));
@@ -1312,6 +1412,7 @@ extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 redraw(window);
             }
         }
+        WM_UPDATE => updated(window),
         WM_FROZE => froze(window, w.0 != 0, l.0 as u64),
         WM_TIMER if w.0 == NOTICE_TIMER => try_notice(window),
         WM_TRAY => match l.0 as u32 {

@@ -38,7 +38,7 @@ and what you can do about it.
 - **It changes nothing by itself.** Closing programs and changing startup programs are off until you
   allow them, and it asks before it closes something.
 - **It sends nothing about you.** No account and no ads. Your data stays on your PC. The optional
-  ping check is off until you turn it on.
+  ping check is off until you turn it on, and it looks for updates only when you click.
 - **It does not speed up your PC by magic.** It shows you the cause, and you decide.
 - **It does not know everything.** If there is no clear cause, it says so.
 
@@ -49,6 +49,8 @@ Needs Windows 11, 64-bit. No administrator rights.
 1. [Download the latest version](https://github.com/YeahMah/WhyLag/releases/latest).
 2. Open the file and click **Install**.
 3. Windows may warn you, because the file is not signed. Choose **More info**, then **Run anyway**.
+
+To update it, open Settings in WhyLag? and click **Check for updates**.
 
 To remove it, open Windows Settings and go to Installed apps.
 

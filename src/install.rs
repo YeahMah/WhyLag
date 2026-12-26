@@ -20,6 +20,8 @@ use windows::{
 
 /// Started by Windows to remove the program.
 pub const UNINSTALL: &str = "--uninstall";
+/// Started by the version before, to replace it without asking again.
+pub const UPDATE: &str = "--update";
 const ENTRY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WhyLag");
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -45,6 +47,17 @@ fn folder() -> Option<PathBuf> {
 /// Where the installed program is, or would be.
 pub fn program() -> Option<PathBuf> {
     Some(folder()?.join("WhyLag.exe"))
+}
+
+/// Where a newer version is kept until it replaced this one.
+pub fn downloaded() -> Option<PathBuf> {
+    Some(folder()?.join("WhyLag-update.exe"))
+}
+
+/// Deletes the download after an update. It may still be closing.
+pub fn clean_up() {
+    let Some(file) = downloaded().filter(|f| f.exists()) else { return };
+    std::thread::spawn(move || patiently(|| fs::remove_file(&file)));
 }
 
 fn shortcut() -> Option<PathBuf> {
@@ -82,6 +95,11 @@ pub fn this_copy() -> Opened {
         return Opened::Update(installed);
     }
     compare(&installed, version())
+}
+
+/// Whether this version is newer than the running one.
+pub fn is_newer(version: &str) -> bool {
+    numbers(version) > numbers(self::version())
 }
 
 fn compare(installed: &str, own: &str) -> Opened {
@@ -167,6 +185,9 @@ pub fn uninstall(data: bool) -> Result<()> {
         }
     }
     let (folder, program) = folder().zip(program()).ok_or("The program was not found.")?;
+    if let Some(file) = downloaded() {
+        let _ = fs::remove_file(file);
+    }
     // A running program cannot delete itself, so this waits until it ended.
     // The paths go through the environment, where no character is special.
     let command = "/d /c for /l %i in (1,1,20) do if exist \"%WHYLAG_EXE%\" \
@@ -225,6 +246,7 @@ mod tests {
         assert_eq!(compare("1.10", "1.9.3"), Opened::Outdated);
         assert_eq!(compare("1.0", "1.0.1"), Opened::Update("1.0".into()));
         assert_eq!(compare("1.9", "1.10"), Opened::Update("1.9".into()));
+        assert!(is_newer("999.0") && !is_newer(version()) && !is_newer("0.9.9"));
         assert_eq!(compare("damaged", "1.0"), Opened::Update("damaged".into()));
     }
 }

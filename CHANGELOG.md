@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7
+
+- Settings, General: "Check for updates" looks for a newer version on GitHub. "Update" downloads it,
+  replaces the installed one and opens it again. History and settings stay.
+- It looks only when you click, and it sends nothing about you or your PC.
+- A download is used only if it is exactly the file that GitHub describes. Otherwise nothing changes.
+- The properties of the file show the name and version.
+- Version 1.6 and older do not have this button, so the step to 1.7 is still a download by hand.
+
 ## 1.6
 
 WhyLag? can now help, not only explain. It changes something only after you allowed it and clicked.

@@ -1,6 +1,6 @@
 [package]
 name = "whylag"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 description = "Press Ctrl+Alt+W after a freeze to see what caused it."
 publish = false
@@ -8,13 +8,17 @@ publish = false
 [dependencies.windows]
 version = "0.62.2"
 features = [
+  "Data_Json",
+  "Foundation_Collections",
   "Wdk_System_SystemInformation",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Globalization",
   "Win32_Graphics_Gdi",
+  "Win32_Networking_WinHttp",
   "Win32_Networking_WinSock",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_NetworkManagement_IpHelper",
   "Win32_System_Com",
