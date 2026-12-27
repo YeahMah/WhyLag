@@ -1299,7 +1299,9 @@ impl View {
         if fit < 1 {
             return;
         }
-        let shown = self.entries.len().min(fit as usize);
+        let newest: Vec<&Entry> = self.entries.iter().rev().collect();
+        let rows = log::runs(&newest);
+        let shown = rows.len().min(fit as usize);
         let card = RECT {
             left: p.at(EDGE),
             top,
@@ -1321,8 +1323,7 @@ impl View {
         // Line the list up with the title.
         let (left, wide, inset) = (p.left, p.wide, p.px(EDGE + INSIDE - PAD));
         p.column(left + inset, wide - inset * 2);
-        let entries: Vec<&Entry> = self.entries.iter().rev().take(shown).collect();
-        self.rows_of(p, &entries);
+        self.rows_of(p, &rows[..shown]);
         p.column(left, wide);
         if show_week && end - card.bottom >= week {
             p.y = card.bottom + p.px(12);
@@ -2099,11 +2100,12 @@ impl View {
             p.space(12);
         }
         let fit = self.fitting(p, bottom, 14 + 30 + 12 + 18);
-        let from = if self.from < all.len() { self.from } else { 0 };
-        let shown: Vec<&Entry> = all.iter().skip(from).take(fit).copied().collect();
+        // The list of one program shows each of its freezes.
+        let rows = if self.filter.is_some() { all.chunks(1).collect() } else { log::runs(&all) };
+        let from = if self.from < rows.len() { self.from } else { 0 };
         p.card(|p| {
             p.space(10);
-            self.rows_of(p, &shown);
+            self.rows_of(p, &rows[from..rows.len().min(from + fit)]);
         });
         let mut buttons = Vec::new();
         if self.filter.is_some() {
@@ -2112,7 +2114,7 @@ impl View {
         if from > 0 {
             buttons.push(("Newer", Action::From(from.saturating_sub(fit))));
         }
-        if from + fit < all.len() {
+        if from + fit < rows.len() {
             buttons.push(("Older", Action::From(from + fit)));
         }
         if !buttons.is_empty() {
@@ -2192,8 +2194,13 @@ impl View {
         p.entry(color, (&g.name, None), &name, &about, &when(g.time), open, false);
     }
 
-    fn rows_of(&self, p: &mut Pen, entries: &[&Entry]) {
-        for e in entries {
+    /// One row for each freeze, or for several that belong together.
+    fn rows_of(&self, p: &mut Pen, rows: &[&[&Entry]]) {
+        for row in rows {
+            let [e] = row else {
+                self.run(p, row);
+                continue;
+            };
             let icon = (e.name.as_str(), Part::behind(e.cause));
             let open = Action::Open(e.time);
             let open = self.saved.contains(&e.time).then_some((open, self.state(open)));
@@ -2203,6 +2210,20 @@ impl View {
             let color = color_of(e.cause, p.theme);
             p.entry(color, icon, &e.title(), &cause, &when(e.time), open, shown);
         }
+    }
+
+    /// Several freezes of one program. A click shows them one by one.
+    fn run(&self, p: &mut Pen, run: &[&Entry]) {
+        let all: Vec<Entry> = run.iter().map(|e| (*e).clone()).collect();
+        let (Some(sum), Some(first)) = (log::offenders(&all).pop(), run.last()) else { return };
+        let minutes = (sum.time - first.time).div_ceil(60).max(1);
+        let about = format!("{} times in {minutes} min", sum.count);
+        let open = Action::Program(sum.time);
+        let shown = self.wide && self.report.is_some() && run.iter().any(|e| e.time == self.time);
+        let icon = (sum.name.as_str(), Part::behind(sum.cause));
+        let open = Some((open, self.state(open)));
+        let color = color_of(sum.cause, p.theme);
+        p.entry(color, icon, &apps::show(&sum.name), &about, &when(sum.time), open, shown);
     }
 
     /// One group of settings, chosen above.
@@ -3849,6 +3870,9 @@ mod tests {
             entry(500_000, "", Cause::Shutdown, true),
             entry(200_000, "", Cause::Memory, false),
             entry(90_000, "my-game.exe", Cause::Stutter, true),
+            entry(20_900, "chrome.exe", Cause::Unknown, true),
+            entry(20_500, "chrome.exe", Cause::Cpu, true),
+            entry(20_000, "chrome.exe", Cause::Unknown, true),
             entry(9000, "my-game.exe", Cause::Unknown, true),
             entry(5000, "", Cause::Unknown, false),
             entry(60, "video-export.exe", Cause::Cpu, true),
@@ -3993,7 +4017,7 @@ mod tests {
                 v.samples = last_minute(&all).to_vec();
                 v.report = Some(analyze(&v.samples));
                 v.repeats = Some("3 times in the last 7 days.".into());
-                v.time = v.entries[6].time;
+                v.time = v.entries.last().unwrap().time;
                 v.page = Page::History;
                 for list in 0..3 {
                     v.set_list(list);

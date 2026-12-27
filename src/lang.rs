@@ -701,6 +701,10 @@ const FIXED: &[(&str, &str)] = &[
     ("Older ones are deleted", "يحذف ما هو أقدم"),
     ("Your files", "ملفاتك"),
     ("Freezes, reports, games and settings", "التجمدات والتقارير والألعاب والإعدادات"),
+    (
+        "The graphics card only got busy after the freeze began, so it is not the cause",
+        "انشغل كرت الشاشة بعد بداية التجمد فقط، فليس هو السبب",
+    ),
     ("Save the report", "حفظ التقرير"),
     ("A file on your desktop, only on this PC", "ملف على سطح المكتب، في جهازك فقط"),
     ("Save", "احفظ"),
@@ -812,6 +816,7 @@ const PATTERNS: &[(&str, &str)] = &[
     ("{n} min in total", "{0:دقيقة:دقيقتان:دقائق:دقيقة} بالمجموع"),
     ("{n} min", "{0:دقيقة:دقيقتان:دقائق:دقيقة}"),
     ("{n} days", "{0:يوم:يومان:أيام:يومًا}"),
+    ("{n} times in {n} min", "{0:مرة:مرتين:مرات:مرة} خلال {1:دقيقة:دقيقتين:دقائق:دقيقة}"),
     ("{n} times", "{0:مرة:مرتين:مرات:مرة}"),
     ("{n} in total", "{0} بالمجموع"),
     // Live

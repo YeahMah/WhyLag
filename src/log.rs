@@ -148,6 +148,20 @@ pub fn prune(before: u64) {
     });
 }
 
+/// Puts freezes of the same program together that followed each other closely, such as a
+/// program that is started again and again. Takes the newest first, and keeps the order.
+pub fn runs<'a>(entries: &'a [&'a Entry]) -> Vec<&'a [&'a Entry]> {
+    /// At most this long between two of them.
+    const APART: u64 = 15 * 60;
+    /// Fewer are clearer one by one.
+    const LEAST: usize = 3;
+    let same = |a: &&Entry, b: &&Entry| {
+        a.auto && b.auto && !a.name.is_empty() && a.name == b.name && a.time.abs_diff(b.time) <= APART
+    };
+    let split = |run: &'a [&'a Entry]| run.chunks(if run.len() < LEAST { 1 } else { run.len() });
+    entries.chunk_by(same).flat_map(split).collect()
+}
+
 /// One program in the list of past freezes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offender {
@@ -254,6 +268,27 @@ mod tests {
         assert_eq!(sums.len(), 2);
         assert_eq!((&*sums[0].name, sums[0].count, sums[0].time), ("b.exe", 3, 50));
         assert_eq!(sums[0].cause, Cause::Memory);
+    }
+
+    #[test]
+    fn puts_repeated_freezes_together() {
+        let list = [
+            entry(9000, true, "a.exe"),
+            entry(8900, true, "a.exe"),
+            entry(8100, true, "a.exe"),
+            entry(8000, true, "b.exe"),
+            entry(7900, true, "b.exe"),
+            entry(7800, true, ""),
+            entry(7700, true, ""),
+            entry(7600, true, ""),
+            entry(5000, true, "a.exe"),
+            entry(4900, true, "a.exe"),
+            entry(3000, true, "a.exe"),
+        ];
+        let list: Vec<&Entry> = list.iter().collect();
+        let sizes: Vec<usize> = runs(&list).iter().map(|r| r.len()).collect();
+        assert_eq!(sizes, [3, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert!(runs(&[]).is_empty());
     }
 
     #[test]

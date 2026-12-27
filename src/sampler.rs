@@ -319,6 +319,7 @@ impl Sampler {
             }
             entry = unsafe { entry.add(p.next_entry as usize) };
         }
+        self.totals.values_mut().for_each(Totals::limit);
         let round = self.round;
         self.seen.retain(|_, s| s.round == round);
 
@@ -429,6 +430,15 @@ pub fn minute_until(samples: &[Sample], end: f64) -> &[Sample] {
 
 pub fn last_minute(samples: &[Sample]) -> &[Sample] {
     minute_until(samples, samples.last().map_or(0.0, |s| s.t))
+}
+
+impl Totals {
+    /// Windows reads the clock and the use a moment apart, so a busy program can seem to use
+    /// a little more than everything.
+    fn limit(&mut self) {
+        self.cpu = self.cpu.min(100.0);
+        self.gpu = self.gpu.min(100.0);
+    }
 }
 
 /// Every program that is among the biggest users of anything.

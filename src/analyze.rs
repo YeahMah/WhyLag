@@ -282,6 +282,15 @@ pub fn analyze_with(samples: &[Sample], events: &[Event]) -> Report {
     let cpu = episode(samples, MIN_EPISODE, |s| s.cpu >= CPU_FULL);
     let vram = episode(samples, MIN_EPISODE, vram_full);
     let gpu = episode(samples, MIN_EPISODE, |s| s.gpu_percent() >= GPU_FULL);
+    // A program that loads while its window is frozen fills the card too. That is not the cause.
+    let late = gpu.filter(relevant).is_some_and(|e| {
+        hung.is_some_and(|h| {
+            let began = start(h) - HUNG_AFTER;
+            let before = |s: &Sample| (began - HUNG_LOOKBACK..=began).contains(&s.t);
+            start(e) > began && !samples.iter().any(|s| before(s) && s.gpu_percent() >= GPU_FULL)
+        })
+    });
+    let gpu = gpu.filter(|_| !late);
     let disk = episode(samples, MIN_EPISODE, disk_slow);
     let net = episode(samples, NET_EPISODE, net_bad);
     let heat = episode(samples, HEAT_EPISODE, |s| heat(s).is_some_and(|h| h.slowed));
@@ -371,7 +380,7 @@ pub fn analyze_with(samples: &[Sample], events: &[Event]) -> Report {
     details.extend(findings.iter().map(|f| f.text.clone()));
     if findings.is_empty() {
         let mut normal = vec!["CPU", "memory"];
-        if samples.iter().any(|s| s.gpu.is_some()) {
+        if !late && samples.iter().any(|s| s.gpu.is_some()) {
             normal.push("graphics card");
         }
         if samples.iter().any(|s| s.net.is_some()) {
@@ -386,6 +395,9 @@ pub fn analyze_with(samples: &[Sample], events: &[Event]) -> Report {
                 "{name} was keeping at least one CPU core busy meanwhile."
             ));
         }
+    }
+    if late {
+        details.push("The graphics card only got busy after the freeze began, so it is not the cause.".into());
     }
 
     let nothing = frozen.is_none()
@@ -1379,6 +1391,28 @@ mod tests {
         }));
         assert_eq!(r.verdict, Verdict::NotSure);
         assert!(r.details[0].contains("normal for many games"));
+    }
+
+    #[test]
+    fn a_card_that_got_busy_after_the_freeze_began_is_not_the_cause() {
+        let run = |busy: usize| {
+            analyze(&minute(|i, s| {
+                if i >= busy {
+                    busy_card(s, "render.exe");
+                }
+                if i >= 30 {
+                    s.hung = Some("render.exe".into());
+                }
+            }))
+        };
+        let late = run(40);
+        assert_eq!((late.verdict, late.cause), (Verdict::Froze("render.exe".into()), Cause::Unknown));
+        assert!(late.details.iter().any(|d| d.contains("after the freeze began")));
+        assert!(!late.details.iter().any(|d| d.contains("graphics card") && d.contains("normal")));
+        // It was already full when the window stopped answering.
+        let early = run(20);
+        assert_eq!(early.cause, Cause::Graphics);
+        assert!(!early.details.iter().any(|d| d.contains("after the freeze began")));
     }
 
     #[test]

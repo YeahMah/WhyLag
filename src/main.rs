@@ -1116,6 +1116,9 @@ fn act(window: HWND, action: Action) {
             with_app(|app| app.view.set_from(from));
         }
         Action::Program(time) => {
+            if with_app(|app| app.view.page != Page::History) == Some(true) {
+                open(window, Page::History);
+            }
             with_app(|app| app.view.show_program(time));
         }
         Action::AllFreezes => {

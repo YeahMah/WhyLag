@@ -7,6 +7,10 @@
 - Nothing is sent without that click. Files are deleted after 90 days.
 - "Export for testing" is called "Save the report" now, and says that the file stays on your PC. The
   file starts with an explanation of its numbers.
+- A freeze is no longer blamed on the graphics card when the card only got busy after the freeze began.
+- A program can no longer seem to use more than 100% of the processor or the graphics card.
+- History: when one program freezes at least three times shortly after each other, it is one row, such
+  as "22 times in 49 min". Click it to see each freeze.
 
 ## 1.8
 
