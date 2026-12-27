@@ -1173,7 +1173,7 @@ fn act(window: HWND, action: Action) {
 
 /// Says what will be in the file, saves it, and shows it in its folder.
 fn export_now(window: HWND) {
-    let text = "This saves one file on your desktop. WhyLag? sends nothing, you decide who gets it.\n\n\
+    let text = "This saves a report as a file on your desktop. It stays on this PC, and nothing is sent.\n\n\
          In it: past freezes and their reports, games, names of programs, and your processor, \
          memory, graphics card and Windows version.\n\nSave it?";
     let style = MB_YESNO | MB_ICONQUESTION;
@@ -1198,7 +1198,8 @@ fn send_now(window: HWND) {
         return;
     }
     let text = send::text();
-    let about = "Send the last 30 days to the developer of WhyLag?\n\n\
+    let about = "Send a report of the last 30 days to the developer of WhyLag?\n\n\
+         It goes over the internet and helps to improve the program.\n\n\
          In it: past freezes and their reports, games, names of programs, and your processor, \
          memory, graphics card and Windows version.\n\n\
          Your name and folders are not in it. Only the developer can read it, and it is deleted after 90 days.";

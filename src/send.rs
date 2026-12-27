@@ -6,18 +6,18 @@ use crate::{
     web::{self, Server},
 };
 
-/// Where the inbox is, without "https://". Empty until it is online, and then there is no button.
-const HOST: &str = "";
+/// Where the inbox is, without "https://". Without an address there is no button.
+const HOST: &str = "whylag-inbox.whylag.workers.dev";
 /// The inbox takes no more than this.
 const LARGEST: usize = 1 << 20;
 
-/// Older things are not sent. "Export for testing" still has them.
+/// Older things are not sent. "Save the report" still has them.
 const DAYS: u64 = 30;
 
 const NO_ANSWER: &str = "Not sent. Check your internet and try again.";
 const TOO_MANY: &str = "You already sent several today. Try again tomorrow.";
 const FULL: &str = "Not sent. The inbox takes nothing right now, try again tomorrow.";
-const REFUSED: &str = "Not sent. The inbox did not accept the file, export it instead.";
+const REFUSED: &str = "Not sent. The inbox did not accept the report, save it instead.";
 
 /// Everything that can go wrong here.
 pub const FAILURES: [&str; 4] = [NO_ANSWER, TOO_MANY, FULL, REFUSED];

@@ -2474,8 +2474,8 @@ impl View {
             self.command(p, icon::FOLDER, "Your files", about, "Open", Action::Folder);
             self.sending(p);
             p.divider();
-            let about = "One file to send, to improve WhyLag?.";
-            self.command(p, icon::EXPORT, "Export for testing", about, "Export", Action::Export);
+            let about = "A file on your desktop, only on this PC.";
+            self.command(p, icon::EXPORT, "Save the report", about, "Save", Action::Export);
             p.divider();
             let about = "Freezes, reports and games.";
             self.command(p, icon::DELETE, "Clear history", about, "Clear", Action::ClearHistory);
@@ -2493,7 +2493,7 @@ impl View {
         let sent;
         let (about, button) = match &self.sending {
             Sending::Impossible => return,
-            Sending::Ready => ("Helps to improve WhyLag?. You can look at it first.", "Send"),
+            Sending::Ready => ("A report over the internet, to improve WhyLag?.", "Send"),
             Sending::Now => ("Sending...", ""),
             Sending::Sent(code) => {
                 sent = format!("Sent, thank you! Its number is {code}.");

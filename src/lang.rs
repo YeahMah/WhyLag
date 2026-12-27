@@ -701,16 +701,16 @@ const FIXED: &[(&str, &str)] = &[
     ("Older ones are deleted", "يحذف ما هو أقدم"),
     ("Your files", "ملفاتك"),
     ("Freezes, reports, games and settings", "التجمدات والتقارير والألعاب والإعدادات"),
-    ("Export for testing", "تصدير للاختبار"),
-    ("One file to send, to improve WhyLag?", "ملف واحد ترسله لتحسين [WhyLag?]"),
-    ("Export", "صدر"),
+    ("Save the report", "حفظ التقرير"),
+    ("A file on your desktop, only on this PC", "ملف على سطح المكتب، في جهازك فقط"),
+    ("Save", "احفظ"),
     ("Clear history", "مسح السجل"),
     ("Freezes, reports and games", "التجمدات والتقارير والألعاب"),
     ("Clear", "امسح"),
     ("Everything stays on this PC", "كل شيء يبقى على هذا الجهاز"),
     ("Everything stays on this PC until you send it", "كل شيء يبقى على هذا الجهاز حتى ترسله أنت"),
     ("Send to the developer", "إرسال للمطور"),
-    ("Helps to improve WhyLag?. You can look at it first", "يساعد في تحسين [WhyLag?]، ويمكنك رؤيته أولًا"),
+    ("A report over the internet, to improve WhyLag?", "تقرير عبر الإنترنت لتحسين [WhyLag?]"),
     ("Send", "أرسل"),
     ("Sending...", "جارٍ الإرسال..."),
     ("Not sent. Check your internet and try again", "لم يرسل. تأكد من الإنترنت ثم حاول مجددًا"),
@@ -720,10 +720,17 @@ const FIXED: &[(&str, &str)] = &[
         "لم يرسل. الصندوق لا يستقبل الآن، حاول مجددًا غدًا",
     ),
     (
-        "Not sent. The inbox did not accept the file, export it instead",
-        "لم يرسل. لم يقبل الصندوق الملف، استخدم التصدير بدلًا من ذلك",
+        "Not sent. The inbox did not accept the report, save it instead",
+        "لم يرسل. لم يقبل الصندوق التقرير، احفظه بدلًا من ذلك",
     ),
-    ("Send the last 30 days to the developer of WhyLag?", "هل تريد إرسال آخر 30 يومًا إلى مطور [WhyLag?]؟"),
+    (
+        "Send a report of the last 30 days to the developer of WhyLag?",
+        "هل تريد إرسال تقرير عن آخر 30 يومًا إلى مطور [WhyLag?]؟",
+    ),
+    (
+        "It goes over the internet and helps to improve the program",
+        "يرسل عبر الإنترنت، ويساعد في تطوير البرنامج وتحسينه",
+    ),
     (
         "Your name and folders are not in it. Only the developer can read it, and it is deleted after 90 days",
         "ليس فيه اسمك ولا مجلداتك. لا يقرؤه إلا المطور، ويحذف بعد 90 يومًا",
@@ -750,8 +757,8 @@ const FIXED: &[(&str, &str)] = &[
         "هل تريد حذف كل التجمدات السابقة وتقاريرها والألعاب؟",
     ),
     (
-        "This saves one file on your desktop. WhyLag? sends nothing, you decide who gets it",
-        "سيحفظ ملف واحد على سطح المكتب. [WhyLag?] لا يرسل شيئًا، وأنت تقرر من يستلمه",
+        "This saves a report as a file on your desktop. It stays on this PC, and nothing is sent",
+        "سيحفظ التقرير كملف على سطح المكتب. يبقى في جهازك، ولا يرسل شيء",
     ),
     (
         "In it: past freezes and their reports, games, names of programs, and your processor, \

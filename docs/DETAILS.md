@@ -33,10 +33,10 @@ Everything WhyLag? does, its limits, and how to build it. The short version is i
 - Your data stays on your PC, in `%LOCALAPPDATA%\WhyLag`: past freezes, their
   reports, games, settings, your answers, a few numbers per day, and the names and places of the
   programs in them.
-- "Export for testing" in Settings saves one file on your desktop that you can send to someone.
+- "Save the report" in Settings saves one file on your desktop. It is not sent anywhere.
   It has the freezes, reports, games, names of programs and the parts of your PC, but no folders.
 - An optional ping check, off until you turn it on in Settings, pings your router and
-  1.1.1.1 every two seconds to tell a frozen game from a lost connection. Nothing else is sent.
+  1.1.1.1 every two seconds to tell a frozen game from a lost connection. Nothing else is sent by itself.
   It is not a speed test: the ping says how fast a server answers, not how fast you download.
 
 ## Limits
@@ -53,9 +53,8 @@ Everything WhyLag? does, its limits, and how to build it. The short version is i
 
 ## The inbox
 
-This is not online yet, so WhyLag? has no button for it and sends nothing. It is made for a later
-version: a button in Settings that sends the last 30 days of an export, after it asked and you could
-look at it. Files are deleted after 90 days.
+"Send to the developer" in Settings sends a report of the last 30 days, after it asked and you could
+look at it. Only the developer can read it. Files are deleted after 90 days.
 
 `inbox/` is the other side of it, for Cloudflare Workers with a D1 database. Anyone can send to it, so it protects itself:
 
@@ -111,7 +110,7 @@ the program from `dist` has to be attached to it.
 | `src/close.rs` | Asks a program to close, after a click |
 | `src/feedback.rs` | What the user said about the answers |
 | `src/export.rs` | One file with everything needed to improve the answers |
-| `src/send.rs`, `web.rs` | Sends an export to the inbox, not in use yet |
+| `src/send.rs`, `web.rs` | Sends an export to the inbox, only after a click |
 | `src/lang.rs` | The Arabic texts. Files and exports stay in English |
 | `src/install.rs` | Installing, updating and removing |
 | `src/update.rs` | Looks for a newer version on GitHub and downloads it, after a click |

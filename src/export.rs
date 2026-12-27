@@ -18,16 +18,32 @@ use windows::{
     core::HSTRING,
 };
 
+/// Explains a saved file to whoever opens it. A sent one does not need it, and the inbox
+/// takes only what `text` writes.
+const GUIDE: &str = "\
+A report of WhyLag?, saved on this PC. How to read it:
+- Times are seconds since 1970, UTC. Days are days since 1970.
+- freezes: auto was noticed by itself, asked was asked for by the user.
+- games: how many seconds it was played, the hottest graphics card in Celsius, freezes and stutters.
+- days: seconds in which WhyLag? watched, and in which memory, processor or disk were too busy.
+- report: one freeze and the readings before it, one line for each second. The numbers in a sample:
+  seconds since the PC started, seconds covered, processor %, memory %, graphics card %, disk %,
+  ping in ms, 1 if a window did not answer, graphics card in Celsius, short stutters.
+  \"-\" was not known, and \"none\" is a ping without an answer.
+- An unknown cause means that there was no clear one.
+
+";
+
 /// Saves the file on the desktop and returns where.
 pub fn save() -> std::io::Result<PathBuf> {
     let t = unsafe { GetLocalTime() };
     let name = format!(
-        "WhyLag-export-{}{:02}{:02}-{:02}{:02}{:02}.txt",
+        "WhyLag-report-{}{:02}{:02}-{:02}{:02}{:02}.txt",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
     let folder = desktop().ok_or_else(|| std::io::Error::other("Windows did not say where the desktop is."))?;
     let path = folder.join(name);
-    fs::write(&path, text(0))?;
+    fs::write(&path, format!("{GUIDE}{}", text(0)))?;
     Ok(path)
 }
 

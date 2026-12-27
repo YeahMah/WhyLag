@@ -3,6 +3,8 @@
 name = "whylag-inbox"
 main = "worker.js"
 compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
 
 [vars]
 # "no" closes the inbox at once, for example during an attack.
@@ -15,4 +17,4 @@ crons = ["17 3 * * *"]
 binding = "DB"
 database_name = "whylag-inbox"
 # Filled in when the database is made.
-database_id = ""
+database_id = "b2095834-7411-448f-ba67-d08587babe5a"

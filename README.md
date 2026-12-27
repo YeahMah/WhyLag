@@ -37,8 +37,9 @@ and what you can do about it.
 
 - **It changes nothing by itself.** Closing programs and changing startup programs are off until you
   allow them, and it asks before it closes something.
-- **It sends nothing about you.** No account and no ads. Your data stays on your PC. The optional
-  ping check is off until you turn it on, and it looks for updates only when you click.
+- **It sends nothing about you by itself.** No account and no ads. Your data stays on your PC, unless
+  you click "Send to the developer" and agree. You can look at the file first. The optional ping check
+  is off until you turn it on, and it looks for updates only when you click.
 - **It does not speed up your PC by magic.** It shows you the cause, and you decide.
 - **It does not know everything.** If there is no clear cause, it says so.
 

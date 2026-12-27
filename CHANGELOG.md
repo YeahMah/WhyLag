@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9
+
+- Settings, Data: "Send to the developer" sends a report of the last 30 days over the internet, so
+  you do not have to send a file yourself. It asks each time, and you can look at the file first.
+- Nothing is sent without that click. Files are deleted after 90 days.
+- "Export for testing" is called "Save the report" now, and says that the file stays on your PC. The
+  file starts with an explanation of its numbers.
+
 ## 1.8
 
 - Checkup, Startup: programs are in groups now: those that start with Windows, those turned off, and
